@@ -1,16 +1,17 @@
 {
   "name": "bitfs-protocol-docs",
+  "packageManager": "pnpm@11.5.1",
   "version": "1.0.0",
   "private": true,
   "description": "Source-driven multilingual documentation for BitFSProtocol",
   "scripts": {
     "clean": "node scripts/clean.mjs",
     "generate:api": "node scripts/generate-api.mjs",
-    "build": "npm run clean && npm run generate:api && docusaurus build",
-    "start": "npm run generate:api && docusaurus start",
+    "build": "pnpm run clean && pnpm run generate:api && docusaurus build",
+    "start": "pnpm run generate:api && docusaurus start",
     "serve": "docusaurus serve",
-    "write-translations": "npm run generate:api && docusaurus write-translations --locale zh-CN",
-    "check": "npm run build"
+    "write-translations": "pnpm run generate:api && docusaurus write-translations --locale zh-CN",
+    "check": "pnpm run build"
   },
   "dependencies": {
     "@easyops-cn/docusaurus-search-local": "0.55.3",

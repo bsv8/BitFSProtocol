@@ -143,7 +143,7 @@ Run the test suite with:
 make test
 # 或分别运行：
 go test ./...
-npm ci --prefix typescript && npm test --prefix typescript
+pnpm --dir typescript install --frozen-lockfile && pnpm --dir typescript test
 ```
 
 ## 0.4.0 卖方批次上限

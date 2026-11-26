@@ -21,15 +21,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.5.1
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: typescript/package-lock.json
-      - run: npm ci --prefix typescript
-      - run: npm run typecheck --prefix typescript
-      - run: npm run build --prefix typescript
-      - run: npm test --prefix typescript
+          cache: pnpm
+          cache-dependency-path: typescript/pnpm-lock.yaml
+      - run: pnpm --dir typescript install --frozen-lockfile
+      - run: pnpm --dir typescript run typecheck
+      - run: pnpm --dir typescript run build
+      - run: pnpm --dir typescript test
 
   conformance:
     name: Go/TypeScript 跨语言一致性门禁
@@ -41,13 +44,16 @@ jobs:
         with:
           go-version: '1.26.x'
           cache-dependency-path: go.sum
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.5.1
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: typescript/package-lock.json
-      - run: npm ci --prefix typescript
+          cache: pnpm
+          cache-dependency-path: typescript/pnpm-lock.yaml
+      - run: pnpm --dir typescript install --frozen-lockfile
       - name: Go 消费根清单与共享无效 wire 真值
         run: go test ./internal/conformance ./wire ./pool -run 'Manifest|RoleFixture|RoleReject|SharedInvalidWireFixtures'
       - name: TypeScript 消费同一清单、wire、交易与 transport 真值
-        run: npm run test:conformance --prefix typescript
+        run: pnpm --dir typescript run test:conformance

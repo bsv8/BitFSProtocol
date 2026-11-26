@@ -9,15 +9,15 @@ test-go:
 
 # test-typescript 运行 TypeScript 类型检查、构建与测试。
 test-typescript:
-	npm ci --prefix typescript
-	npm run typecheck --prefix typescript
-	npm run build --prefix typescript
-	npm test --prefix typescript
+	pnpm --dir typescript install --frozen-lockfile
+	pnpm --dir typescript run typecheck
+	pnpm --dir typescript run build
+	pnpm --dir typescript test
 
 # conformance 明确表示 Go 与 TypeScript 消费同一套 fixtures。
 conformance:
 	go test ./internal/conformance ./wire ./pool -run 'Manifest|RoleFixture|RoleReject|SharedInvalidWireFixtures'
-	npm run test:conformance --prefix typescript
+	pnpm --dir typescript run test:conformance
 
 fmt-check-go:
 	test -z "$$(gofmt -l $$(find . -path ./vendor -prune -o -path ./typescript -prune -o -name '*.go' -print))"
