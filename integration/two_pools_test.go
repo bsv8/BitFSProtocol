@@ -111,7 +111,7 @@ func TestCrossPoolContentAndArbitrationEvidenceAreRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prepared, err := f.Arbiter.PrepareArbitration(testFacts(testBaseTime), rawKind8.Bytes(), testArbitrationFeeSatoshis)
+	prepared, err := f.Arbiter.PrepareArbitration(testFacts(testBaseTime), rawKind8.Bytes())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,7 +222,7 @@ func TestCrossPoolArbitrationRetrievalIsRefused(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		prepared, err := f.Arbiter.PrepareArbitration(testFacts(testBaseTime), rawKind8.Bytes(), testArbitrationFeeSatoshis)
+		prepared, err := f.Arbiter.PrepareArbitration(testFacts(testBaseTime), rawKind8.Bytes())
 		if err != nil {
 			t.Fatal(err)
 		}

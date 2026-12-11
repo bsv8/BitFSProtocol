@@ -201,12 +201,12 @@ func restoreBuyerLocalPoolCheckpoint(rawKind5, rawKind7 []byte, opening *pool.Op
 		return nil, err
 	}
 	state := &pool.PaymentState{
-		RefundTemplateTxID:        parsed.RefundTemplateTxID,
-		RawTx:                     append([]byte(nil), unsigned.RawTx...),
-		PaymentSequence:           parsed.PaymentSequence,
-		BuyerAmountSatoshis:       parsed.BuyerAmountSatoshis,
-		SellerAmountSatoshis:      parsed.SellerAmountSatoshis,
-		ArbiterAmountSatoshis:     parsed.ArbiterAmountSatoshis,
+		RefundTemplateTxID:   parsed.RefundTemplateTxID,
+		RawTx:                append([]byte(nil), unsigned.RawTx...),
+		PaymentSequence:      parsed.PaymentSequence,
+		BuyerAmountSatoshis:  parsed.BuyerAmountSatoshis,
+		SellerAmountSatoshis: parsed.SellerAmountSatoshis,
+
 		PaymentAuthorizationID:    authorizationID,
 		BuyerTransactionSignature: append([]byte(nil), update.BuyerPaymentTransactionSignature...),
 		PoolOutputSatoshis:        parsed.PoolOutputSatoshis,

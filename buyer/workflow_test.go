@@ -26,13 +26,13 @@ import (
 )
 
 const (
-	testBlockHeight              protocol.BlockHeight = 900000
-	testArbitrationFeeSatoshis   protocol.Satoshis    = 500
-	testMinerFeeRateSatPerKB     uint64               = 1
-	testPoolOutputSatoshis       uint64               = 100000
-	tinyPoolOutputSatoshis       uint64               = 20000
-	expensiveSeedPriceSatoshis   uint64               = 999999
-	testHeightLockRefundLockTime uint32               = 900500
+	testBlockHeight protocol.BlockHeight = 900000
+
+	testMinerFeeRateSatPerKB     uint64 = 1
+	testPoolOutputSatoshis       uint64 = 100000
+	tinyPoolOutputSatoshis       uint64 = 20000
+	expensiveSeedPriceSatoshis   uint64 = 999999
+	testHeightLockRefundLockTime uint32 = 900500
 )
 
 var testBaseTime = time.Date(2026, 8, 24, 12, 0, 0, 0, time.UTC)
@@ -98,7 +98,7 @@ func samePaymentState(left, right *pool.PaymentState) bool {
 		left.PaymentSequence == right.PaymentSequence &&
 		left.BuyerAmountSatoshis == right.BuyerAmountSatoshis &&
 		left.SellerAmountSatoshis == right.SellerAmountSatoshis &&
-		left.ArbiterAmountSatoshis == right.ArbiterAmountSatoshis &&
+
 		left.PoolOutputSatoshis == right.PoolOutputSatoshis &&
 		bytes.Equal(left.RawTx, right.RawTx) &&
 		bytes.Equal(left.PoolLockingScript, right.PoolLockingScript)
@@ -535,8 +535,8 @@ func TestCompletePoolOpeningRoundTripAndRejectsTampering(t *testing.T) {
 		t.Fatal("opening proof lost the funding transaction")
 	}
 	initial := completed.InitialPool.Payment()
-	if initial.PaymentSequence != 2 || initial.SellerAmountSatoshis != 0 || initial.ArbiterAmountSatoshis != 0 {
-		t.Fatalf("initial state = seq %d seller %d arbiter %d", initial.PaymentSequence, initial.SellerAmountSatoshis, initial.ArbiterAmountSatoshis)
+	if initial.PaymentSequence != 2 || initial.SellerAmountSatoshis != 0 {
+		t.Fatalf("initial state = seq %d seller %d", initial.PaymentSequence, initial.SellerAmountSatoshis)
 	}
 	if completed.InitialPool.RefundTemplateTxID() != prepared.Checkpoint.RefundTemplateTxID() {
 		t.Fatal("initial pool correlation mismatch")
@@ -1043,7 +1043,7 @@ func (f *buyerFixture) buildCustodyWithDeadline(t *testing.T, deadline content.U
 	if err != nil {
 		t.Fatal(err)
 	}
-	prepared, err := f.Arbiter.PrepareArbitration(testFacts(testBaseTime), kind8.Bytes(), testArbitrationFeeSatoshis)
+	prepared, err := f.Arbiter.PrepareArbitration(testFacts(testBaseTime), kind8.Bytes())
 	if err != nil {
 		t.Fatal(err)
 	}

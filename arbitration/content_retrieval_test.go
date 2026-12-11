@@ -354,20 +354,6 @@ func TestVerifyCustodiedContentRejectsTamperedEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	arbiterKey := evidence.keys[2]
-	reFee := cloneReceiptForTest(receipt)
-	reFee.ArbiterAmountSatoshis += 7
-	reFeeCBOR, err := arbitration.MarshalReceipt(reFee)
-	if err != nil {
-		t.Fatal(err)
-	}
-	reFeeSig, err := protocol.SignWireDocument(context.Background(), mustSigner(t, arbiterKey), protocol.WireVersion, 9, reFeeCBOR)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := arbitration.VerifyCustodiedContent(baseRequest, &arbitration.ArbitrationResponse{ArbitrationReceiptCBOR: reFeeCBOR, ArbiterArbitrationReceiptSignature: reFeeSig}); err == nil {
-		t.Fatal("a re-signed receipt with a different fee satisfied the transaction binding")
-	}
-
 	flipped := cloneReceiptForTest(receipt)
 	flipped.ArbiterPaymentTransactionSignature[len(flipped.ArbiterPaymentTransactionSignature)-1] ^= 1
 	flippedCBOR, err := arbitration.MarshalReceipt(flipped)
@@ -485,7 +471,7 @@ func TestAuthenticateContentRetrievalRequestAuthenticatesBuyer(t *testing.T) {
 func forceSignCustodyResponse(t *testing.T, request *arbitration.ArbitrationRequest, arbiterKey *ec.PrivateKey) *arbitration.ArbitrationResponse {
 	t.Helper()
 	local := arbitration.CloneRequest(request)
-	claim, _, _, unsigned, claimID, _, keys, err := arbitration.ValidateRequestEvidence(local, testArbitrationFeeSat)
+	claim, _, _, unsigned, claimID, _, keys, err := arbitration.ValidateRequestEvidence(local)
 	if err != nil {
 		t.Fatalf("premise broken: expired evidence fails structural verification: %v", err)
 	}
@@ -500,7 +486,7 @@ func forceSignCustodyResponse(t *testing.T, request *arbitration.ArbitrationRequ
 	if !bytes.Equal(keys.ArbiterPublicKey, arbiterKey.PubKey().Compressed()) {
 		t.Fatal("premise broken: role keys do not match the signing arbiter")
 	}
-	receipt := &arbitration.ArbitrationReceipt{ArbitrationClaimID: claimID, ArbiterAmountSatoshis: testArbitrationFeeSat, ArbiterPaymentTransactionSignature: append([]byte(nil), arbiterTransactionSignature...)}
+	receipt := &arbitration.ArbitrationReceipt{ArbitrationClaimID: claimID, ArbiterPaymentTransactionSignature: append([]byte(nil), arbiterTransactionSignature...)}
 	receiptCBOR, err := arbitration.MarshalReceipt(receipt)
 	if err != nil {
 		t.Fatal(err)
@@ -525,7 +511,7 @@ func TestExpiredCustodyEvidenceRemainsVerifiable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mustArbiterWorkflow(t).PrepareArbitration(testFacts(), rawKind8, protocol.Satoshis(testArbitrationFeeSat)); err != nil {
+	if _, err := mustArbiterWorkflow(t).PrepareArbitration(testFacts(), rawKind8); err != nil {
 		t.Fatalf("offline prepare of expired custody evidence failed: %v", err)
 	}
 	response := forceSignCustodyResponse(t, evidence.request, keys[2])

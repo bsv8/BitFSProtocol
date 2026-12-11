@@ -119,14 +119,6 @@ func (p *PreparedArbitration) PaymentAuthorizationID() protocol.PaymentAuthoriza
 	return id
 }
 
-// FeeSatoshis 返回冻结仲裁费。
-func (p *PreparedArbitration) FeeSatoshis() protocol.Satoshis {
-	if p == nil {
-		return 0
-	}
-	return p.evidence.FeeSatoshis
-}
-
 // ContentPayloadsCBOR 返回 exact payload attachment 字节副本。
 func (p *PreparedArbitration) ContentPayloadsCBOR() []byte {
 	request := p.Request()
@@ -177,8 +169,8 @@ func (p *PreparedArbitration) PreparedBelongsTo(publicKey []byte) bool {
 }
 
 // PrepareArbitration 完整验证 exact Kind 8 并返回可持久化的普通证据包。
-func (w *Workflow) PrepareArbitration(facts protocol.Facts, rawKind8 []byte, fee protocol.Satoshis) (*PreparedArbitration, error) {
-	evidence, err := realarbiter.PrepareArbitration(rawKind8, fee)
+func (w *Workflow) PrepareArbitration(facts protocol.Facts, rawKind8 []byte) (*PreparedArbitration, error) {
+	evidence, err := realarbiter.PrepareArbitration(rawKind8)
 	if err != nil {
 		return nil, err
 	}
@@ -203,20 +195,17 @@ func (w *Workflow) SignPreparedArbitration(ctx context.Context, facts protocol.F
 
 // RestorePreparedArbitration 从 exact Kind 8 + 冻结费用恢复普通证据包；不读取
 // 任何时间事实（Prepare 时已执行门禁，Sign 会用新 Facts 重查）。
-func RestorePreparedArbitration(rawKind8 []byte, fee protocol.Satoshis) (*PreparedArbitration, error) {
-	if fee == 0 {
-		return nil, protocol.Errorf("arbiter.RestorePreparedArbitration", protocol.CodeInvalidEvidence, 8, "fee_satoshis", "frozen arbitration fee must be positive")
-	}
+func RestorePreparedArbitration(rawKind8 []byte) (*PreparedArbitration, error) {
 	request, err := arbitration.UnmarshalRequest(rawKind8)
 	if err != nil {
 		return nil, err
 	}
-	_, _, _, unsigned, claimID, _, keys, err := arbitration.ValidateRequestEvidence(request, uint64(fee))
+	_, _, _, unsigned, claimID, _, keys, err := arbitration.ValidateRequestEvidence(request)
 	if err != nil {
 		return nil, err
 	}
 	return &PreparedArbitration{
-		evidence:  realarbiter.PreparedArbitrationEvidence{RawKind8: bytes.Clone(rawKind8), CandidateRaw: bytes.Clone(unsigned.RawTx), ArbitrationClaimID: claimID, FeeSatoshis: fee},
+		evidence:  realarbiter.PreparedArbitrationEvidence{RawKind8: bytes.Clone(rawKind8), CandidateRaw: bytes.Clone(unsigned.RawTx), ArbitrationClaimID: claimID},
 		publicKey: append([]byte(nil), keys.ArbiterPublicKey...),
 	}, nil
 }

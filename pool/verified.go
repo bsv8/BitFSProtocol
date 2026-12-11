@@ -182,14 +182,6 @@ func (v *VerifiedPaymentState) BuyerAmountSatoshis() protocol.Satoshis {
 	return protocol.Satoshis(v.state.BuyerAmountSatoshis)
 }
 
-// ArbiterAmountSatoshis 返回仲裁方绝对分配额（绝对聪数）；普通付款恒为零。
-func (v *VerifiedPaymentState) ArbiterAmountSatoshis() protocol.Satoshis {
-	if v == nil || v.state == nil {
-		return 0
-	}
-	return protocol.Satoshis(v.state.ArbiterAmountSatoshis)
-}
-
 // RefundTemplateTxID 返回所属费用池统一关联 ID。
 func (v *VerifiedPaymentState) RefundTemplateTxID() RefundTemplateTxID {
 	if v == nil || v.state == nil {

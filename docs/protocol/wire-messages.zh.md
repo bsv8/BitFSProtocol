@@ -6,7 +6,7 @@
 >
 > 本文定义 wire 的版本模型、报文外形、认证文档、签名域、ID 与命名规则。
 > 买方、卖方、仲裁方的业务职责，001–008 的业务次序，2-of-3 资金池、累计付款、
-> 仲裁费用、托管内容及关闭/退款规则均保持现有协议原意。
+> 费用池支出固定为买方、卖方两个输出，仲裁方保留多签角色。
 
 ---
 
@@ -576,7 +576,6 @@ content hashes 传递绑定，不重复加入 Claim。
 ```text
 arbitration_receipt_cbor = deterministic-CBOR([
   arbitration_claim_id,
-  arbiter_amount_satoshis,
   arbiter_payment_transaction_signature
 ])
 
@@ -585,7 +584,7 @@ arbiter_arbitration_receipt_signature =
 ```
 
 `arbiter_payment_transaction_signature` 是对本地重建仲裁付款交易的原生交易签名；
-`arbiter_arbitration_receipt_signature` 是对 Claim ID、仲裁金额和交易签名字节的普通
+`arbiter_arbitration_receipt_signature` 是对 Claim ID 和交易签名字节的普通
 消息签名。两者职责继续严格分离。
 
 ### 13.2 完整报文
@@ -597,7 +596,7 @@ arbiter_arbitration_receipt_signature =
 ]
 ```
 
-Receipt 有意保持为无版本、无 Kind 的三元业务子文档。版本和 Kind 只存在于完整 wire
+Receipt 有意保持为无版本、无 Kind 的二元业务子文档。版本和 Kind 只存在于完整 wire
 外层，并由统一 `SignWireDocument(..., 1, 9, arbitration_receipt_cbor)` 纳入签名上下文。
 
 ---
@@ -923,8 +922,8 @@ CDDL 真值是 `spec/v1/wire-messages.cddl`。
 - 一个 003 payment sequence 原子授权一个有序内容批次；
 - 004 payload 通过 003 的有序 content hashes 绑定；
 - 005 只传 authorization ID 与 Buyer 交易签名，交易由双方本地重建；
-- 007 由 Seller 提交 Claim/payload，Arbiter 验证、托管、计费并独立重建交易；
-- 仲裁费用是 Arbiter 状态交易中的正数绝对分配；
+- 007 由 Seller 提交 Claim/payload，Arbiter 验证、托管并独立重建交易；
+- 仲裁免费，卖方输出来自付款授权，买方输出为扣除卖方金额和模板矿工费后的余额；
 - 008 对“不可交付/可交付”都返回 Arbiter 签名的 Kind 11；可交付分支只取回托管内容，
   不替 Buyer 关池，不产生 005，不声明交易已经上链；
 - 006 关池通过 Kind 12/13 交换关池请求和完整关闭交易，报文定义与开池一起归属 002；

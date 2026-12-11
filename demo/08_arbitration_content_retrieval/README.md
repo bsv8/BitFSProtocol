@@ -16,7 +16,7 @@ go run ./demo/08_arbitration_content_retrieval/01_retrieve_content
 // 应用侧（一次性）：Seller 托管 + Arbiter 签署（复用 007）
 rawKind8 = seller.PrepareArbitration(...).Bytes()   // 内含唯一 payload 真值
 persist(exact Kind 8)                                // 此时尚无 Kind 9
-prepared = arbiter.PrepareArbitration(ctx, facts, rawKind8, fee)
+prepared = arbiter.PrepareArbitration(rawKind8)
 persist(Claim ID、冻结费用等托管字段)
 kind9 = arbiter.SignPreparedArbitration(ctx, facts, prepared).Bytes()
 persist(exact canonical Kind 9)                      // 此后记录才可取回

@@ -4,27 +4,22 @@ import (
 	"bytes"
 
 	"github.com/bsv8/BitFSProtocol/arbitration"
-	"github.com/bsv8/BitFSProtocol/protocol"
 )
 
 // restorePreparedArbitration 从应用持久化的 exact 托管证据（exact Kind 8
-// bytes + 冻结仲裁费）恢复 preparedArbitration：重新执行完整时间无关证据链
-// （Claim 结构、买卖双方签名、逐 payload 哈希、按冻结费用独立重建 candidate、
+// bytes）恢复 preparedArbitration：重新执行完整时间无关证据链
+// （Claim 结构、买卖双方签名、逐 payload 哈希、独立重建 candidate、
 // Claim ID/授权 ID/证据承诺全部重算），绝不信任任何持久化派生字段。
 //
 // 与 PrepareArbitration 的差别只有两点：本入口不读取任何事实——deadline 与
 // refund 门禁在 Prepare 时已执行，SignPreparedArbitration 会用新 Facts 再查
 // deadline；恢复后的值与 Prepare 产物在相同输入下逐字段一致。
-func restorePreparedArbitration(rawKind8 []byte, fee protocol.Satoshis) (*preparedArbitration, error) {
-	const op = "arbiter.restorePreparedArbitration"
-	if fee == 0 {
-		return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 8, "fee_satoshis", "frozen arbitration fee must be positive")
-	}
+func restorePreparedArbitration(rawKind8 []byte) (*preparedArbitration, error) {
 	request, err := arbitration.UnmarshalRequest(rawKind8)
 	if err != nil {
 		return nil, err
 	}
-	claim, authorization, payloads, unsigned, claimID, authID, keys, err := arbitration.ValidateRequestEvidence(request, uint64(fee))
+	claim, authorization, payloads, unsigned, claimID, authID, keys, err := arbitration.ValidateRequestEvidence(request)
 	if err != nil {
 		return nil, err
 	}
@@ -34,9 +29,9 @@ func restorePreparedArbitration(rawKind8 []byte, fee protocol.Satoshis) (*prepar
 	}
 	return &preparedArbitration{
 		request: request, claim: claim, unsigned: cloneUnsigned(unsigned), payloads: cloneByteSlices(payloads),
-		arbitrationClaimID: claimID, paymentAuthorizationID: authID, arbiterAmountSatoshis: fee,
+		arbitrationClaimID: claimID, paymentAuthorizationID: authID,
 		arbiterPublicKey:    append([]byte(nil), keys.ArbiterPublicKey...),
-		evidenceCommitment:  preparedEvidenceCommitment(exactRequest, claimID[:], uint64(fee), unsigned),
+		evidenceCommitment:  preparedEvidenceCommitment(exactRequest, claimID[:], unsigned),
 		deadlineUnixSeconds: authorization.DeliveryDeadlineUnixSeconds,
 	}, nil
 }

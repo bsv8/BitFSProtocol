@@ -65,7 +65,7 @@ export function validatePoolCloseTransactionRaw (raw: Uint8Array): void {
   if (raw.byteLength === 0) throw new WireError('invalid_evidence', 0, 'close_transaction_raw', '关池交易不能为空')
   if (raw.byteLength > 65536) throw new WireError('malformed_wire', 0, 'close_transaction_raw', '关池交易超过 65536 bytes')
   const shape = preflightTransactionRaw(raw)
-  if (shape.inputs !== 1 || shape.outputs !== 3) throw new WireError('invalid_evidence', 0, 'close_transaction_raw', '关池交易必须恰好一个输入和三个输出')
+  if (shape.inputs !== 1 || shape.outputs !== 2) throw new WireError('invalid_evidence', 0, 'close_transaction_raw', '关池交易必须恰好一个输入和两个输出')
 }
 
 /** Bitcoin SV ForkID|All sighash 类型（低字节 0x41）。 */
@@ -135,7 +135,6 @@ export interface ArbitrationCandidateInput {
   refundTemplateRaw: Uint8Array
   paymentSequence: bigint
   sellerAmountSatoshis: bigint
-  arbiterAmountSatoshis: bigint
 }
 
 /** 返回规范交易的 nLockTime。 */
@@ -143,25 +142,24 @@ export function transactionLockTime (rawTransaction: Uint8Array): number { retur
 
 /**
  * 从 Claim 唯一确定性重建仲裁 candidate。算法逐项等价于 Go
- * BuildArbitrationPaymentFromClaim：复制规范退款模板，仅替换 sequence 和三个
+ * BuildArbitrationPaymentFromClaim：复制规范退款模板，仅替换 sequence 和两个
  * output 金额；version、outpoint、脚本、nLockTime 以及冻结矿工费均继承模板。
  */
 export function buildArbitrationCandidate (input: Readonly<ArbitrationCandidateInput>): Uint8Array {
   const refund = parseTransaction(input.refundTemplateRaw)
-  if (refund.inputs.length !== 1 || refund.outputs.length !== 3) invalidClaim('refund_template_raw', '退款模板必须是一输入三输出')
+  if (refund.inputs.length !== 1 || refund.outputs.length !== 2) invalidClaim('refund_template_raw', '退款模板必须是一输入两输出')
   if (input.paymentSequence <= BigInt(refund.inputs[0]!.sequence) || input.paymentSequence >= 0xffffffffn) invalidClaim('payment_sequence', '仲裁付款 sequence 无效')
   const refundTotal = refund.outputs.reduce((sum, output) => sum + output.satoshis, 0n)
   if (refundTotal > input.poolOutputSatoshis) invalidClaim('pool_output_satoshis', '退款模板输出超过费用池金额')
-  if (input.arbiterAmountSatoshis <= 0n || input.sellerAmountSatoshis < 0n || input.sellerAmountSatoshis + input.arbiterAmountSatoshis > refundTotal) invalidClaim('arbiter_amount_satoshis', '仲裁金额超过冻结可花费余额')
+  if (input.sellerAmountSatoshis < 0n || input.sellerAmountSatoshis > refundTotal) invalidClaim('seller_amount_satoshis', '卖方金额超过可花费余额')
   const candidate: ParsedTransaction = {
     version: refund.version,
     inputs: refund.inputs.map(value => ({ txid: value.txid.slice(), outputIndex: value.outputIndex, unlockingScript: value.unlockingScript.slice(), sequence: Number(input.paymentSequence) })),
     outputs: refund.outputs.map(value => ({ satoshis: value.satoshis, lockingScript: value.lockingScript.slice() })),
     lockTime: refund.lockTime
   }
-  candidate.outputs[0]!.satoshis = refundTotal - input.sellerAmountSatoshis - input.arbiterAmountSatoshis
+  candidate.outputs[0]!.satoshis = refundTotal - input.sellerAmountSatoshis
   candidate.outputs[1]!.satoshis = input.sellerAmountSatoshis
-  candidate.outputs[2]!.satoshis = input.arbiterAmountSatoshis
   return serializeTransaction(candidate)
 }
 
@@ -186,15 +184,15 @@ export function validateArbitrationClaimStructure (claim: Readonly<ArbitrationCl
     if (error instanceof WireError) throw error
     invalidClaim('refund_template_raw', '退款模板不是规范交易')
   }
-  if (refund.inputs.length !== 1 || refund.outputs.length !== 3) invalidClaim('refund_template_raw', '退款模板必须恰好包含一个输入和三个输出')
+  if (refund.inputs.length !== 1 || refund.outputs.length !== 2) invalidClaim('refund_template_raw', '退款模板必须恰好包含一个输入和两个输出')
   const input = refund.inputs[0]!
   if (allZero(input.txid) || input.outputIndex !== 0 || input.sequence === 0xffffffff || input.unlockingScript.length !== 0) invalidClaim('refund_template_raw', '退款模板 funding outpoint、unlocking script 或 sequence 无效')
   if (claim.paymentSequence <= BigInt(input.sequence) || claim.paymentSequence >= 0xffffffffn) invalidClaim('payment_sequence', '仲裁付款序号必须大于退款序号且不是 final')
-  const expectedScripts = keys.map(p2pkhLock)
+  const expectedScripts = keys.slice(0, 2).map(p2pkhLock)
   for (let index = 0; index < expectedScripts.length; index++) {
     if (!equal(refund.outputs[index]!.lockingScript, expectedScripts[index]!)) invalidClaim('refund_template_raw', `退款模板 output[${index}] 与角色公钥不匹配`)
   }
-  if (refund.outputs[1]!.satoshis !== 0n || refund.outputs[2]!.satoshis !== 0n) invalidClaim('refund_template_raw', '退款模板初始卖方和仲裁方金额必须为零')
+  if (refund.outputs[1]!.satoshis !== 0n) invalidClaim('refund_template_raw', '退款模板初始卖方金额必须为零')
   const outputTotal = refund.outputs.reduce((sum, output) => sum + output.satoshis, 0n)
   if (outputTotal > claim.poolOutputSatoshis || claim.sellerAmountAfterSatoshis > outputTotal) invalidClaim('seller_amount_after_satoshis', '卖方累计金额超过退款模板可花费余额')
   return { buyerPublicKey: keys[0]!, sellerPublicKey: keys[1]!, arbiterPublicKey: keys[2]! }

@@ -1,8 +1,11 @@
 package wire_test
 
 import (
+	"encoding/hex"
 	"encoding/json"
+
 	"flag"
+	"github.com/bsv8/BitFSProtocol/wire"
 	"os"
 	"path/filepath"
 	"testing"
@@ -28,17 +31,23 @@ func TestLegacyExportMatchesCurrent(t *testing.T) {
 		return
 	}
 
-	for name, legacyHex := range legacy {
+	oldReceipt, err := hex.DecodeString(legacy["arbitration_response"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wire.ParseAs(wire.ArbitrationResponse, oldReceipt); err == nil {
+		t.Fatal("legacy paid receipt was accepted")
+	}
+	if len(frozenCurrent) != len(rebuilt) {
+		t.Fatal("current wire vector set differs")
+	}
+	for name, rebuiltHex := range rebuilt {
 		currentHex, ok := frozenCurrent[name]
 		if !ok {
 			t.Fatalf("vector %q missing from frozen current export", name)
 		}
-		rebuiltHex, ok := rebuilt[name]
-		if !ok {
-			t.Fatalf("vector %q missing from rebuilt export", name)
-		}
-		if currentHex != rebuiltHex || ((name == "unsigned_candidate" || name == "payment_update") && legacyHex != rebuiltHex) {
-			t.Fatalf("golden vector %q drifted:\n legacy %s\n frozen %s\n rebuilt %s", name, legacyHex, currentHex, rebuiltHex)
+		if currentHex != rebuiltHex {
+			t.Fatalf("golden vector %q drifted:\n frozen %s\n rebuilt %s", name, currentHex, rebuiltHex)
 		}
 	}
 }

@@ -27,10 +27,10 @@ import (
 )
 
 const (
-	testBlockHeight            protocol.BlockHeight = 900000
-	testArbitrationFeeSatoshis protocol.Satoshis    = 500
-	testMinerFeeRateSatPerKB   uint64               = 1
-	testPoolOutputSatoshis     uint64               = 100000
+	testBlockHeight protocol.BlockHeight = 900000
+
+	testMinerFeeRateSatPerKB uint64 = 1
+	testPoolOutputSatoshis   uint64 = 100000
 )
 
 var testBaseTime = time.Date(2026, 8, 24, 12, 0, 0, 0, time.UTC)
@@ -599,8 +599,8 @@ func TestVerifyFundingDeliveryCompletesProofAndInitialPool(t *testing.T) {
 		t.Fatal("funding verification did not echo the verified funding transaction")
 	}
 	initial := funding.InitialPool.Payment()
-	if initial.PaymentSequence != 2 || initial.SellerAmountSatoshis != 0 || initial.ArbiterAmountSatoshis != 0 {
-		t.Fatalf("initial state = seq %d seller %d arbiter %d", initial.PaymentSequence, initial.SellerAmountSatoshis, initial.ArbiterAmountSatoshis)
+	if initial.PaymentSequence != 2 || initial.SellerAmountSatoshis != 0 {
+		t.Fatalf("initial state = seq %d seller %d", initial.PaymentSequence, initial.SellerAmountSatoshis)
 	}
 	engine, err := pool.NewMultisigPoolEngine(pool.MultisigPoolEngineConfig{BuyerPublicKey: opening.BuyerPublicKey(), SellerPublicKey: opening.SellerPublicKey(), ArbiterPublicKey: opening.ArbiterPublicKey()})
 	if err != nil {
@@ -919,7 +919,7 @@ func (f *sellerFixture) buildCustodyWithDeadline(t *testing.T, deadline content.
 	if err != nil {
 		t.Fatal(err)
 	}
-	prepared, err := f.Arbiter.PrepareArbitration(testFacts(testBaseTime), kind8.Bytes(), testArbitrationFeeSatoshis)
+	prepared, err := f.Arbiter.PrepareArbitration(testFacts(testBaseTime), kind8.Bytes())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -970,15 +970,15 @@ func TestCompleteArbitratedPaymentCompletesCustodiedClaim(t *testing.T) {
 		t.Fatal(err)
 	}
 	// 回执费用、买方授权金额与序号必须逐项落进合并结果。
-	if signed.State().ArbiterAmountSatoshis != uint64(testArbitrationFeeSatoshis) || signed.SellerAmountSatoshis() != protocol.Satoshis(100) || signed.PaymentSequence() != 3 {
+	if signed.SellerAmountSatoshis() != protocol.Satoshis(100) || signed.PaymentSequence() != 3 {
 		t.Fatalf("merged arbitration state = %+v", signed.State())
 	}
 	stateTx, err := pool.ParseCanonicalTransaction(signed.RawTx())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stateTx.Outputs[2].Satoshis != uint64(testArbitrationFeeSatoshis) {
-		t.Fatalf("third output = %d, want receipt fee %d", stateTx.Outputs[2].Satoshis, testArbitrationFeeSatoshis)
+	if len(stateTx.Outputs) != 2 {
+		t.Fatalf("arbitrated transaction has %d outputs, want two", len(stateTx.Outputs))
 	}
 
 	// 本地保存的 payload bundle 与托管附件不一致 → state_conflict。
@@ -1042,7 +1042,6 @@ func TestCompleteArbitratedPaymentRejectsTamperedKind9Evidence(t *testing.T) {
 		responseRaw []byte
 	}{
 		{"claim id", tamperReceipt(func(r *arbitration.ArbitrationReceipt) { r.ArbitrationClaimID[0] ^= 1 })},
-		{"receipt fee", tamperReceipt(func(r *arbitration.ArbitrationReceipt) { r.ArbiterAmountSatoshis += 1 })},
 		{"inner transaction signature", tamperReceipt(func(r *arbitration.ArbitrationReceipt) {
 			r.ArbiterPaymentTransactionSignature = flipLastByte(r.ArbiterPaymentTransactionSignature)
 		})},
@@ -1061,58 +1060,21 @@ func TestCompleteArbitratedPaymentRejectsTamperedKind9Evidence(t *testing.T) {
 		}
 	}
 
-	// 测试持有仲裁方私钥：可以伪造外层签名一致的回执，用于证明卖方的独立
-	// 重建会拒绝内部不一致组合（费用字段与交易签名互相矛盾）。
-	forgeSignedReceipt := func(receipt *arbitration.ArbitrationReceipt) []byte {
-		receiptCBOR, err := arbitration.MarshalReceipt(receipt)
-		if err != nil {
-			t.Fatal(err)
-		}
-		signature, err := protocol.SignWireDocument(ctx, f.arbiterSigner, protocol.WireVersion, 9, receiptCBOR)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return marshalArbitrationResponse(t, &arbitration.ArbitrationResponse{ArbitrationReceiptCBOR: receiptCBOR, ArbiterArbitrationReceiptSignature: signature})
-	}
-
-	// 另一费用的准备材料：交易签名覆盖更高费用的 candidate。
-	otherFeePrepared, err := f.Arbiter.PrepareArbitration(testFacts(testBaseTime), chain.rawKind8, testArbitrationFeeSatoshis+1)
+	// 即使外层签名有效，仲裁交易签名仍必须绑定规范结算候选。
+	badReceipt := *chain.receipt
+	badReceipt.ArbiterPaymentTransactionSignature = bytes.Clone(chain.receipt.ArbiterPaymentTransactionSignature)
+	badReceipt.ArbiterPaymentTransactionSignature[10] ^= 1
+	receiptCBOR, err := arbitration.MarshalReceipt(&badReceipt)
 	if err != nil {
 		t.Fatal(err)
 	}
-	otherFeeKind9, err := f.Arbiter.SignPreparedArbitration(ctx, testFacts(testBaseTime), otherFeePrepared)
+	signature, err := protocol.SignWireDocument(ctx, f.arbiterSigner, protocol.WireVersion, 9, receiptCBOR)
 	if err != nil {
 		t.Fatal(err)
 	}
-	otherFeeArtifact, err := wire.ParseAs(wire.ArbitrationResponse, otherFeeKind9.Bytes())
-	if err != nil {
-		t.Fatal(err)
-	}
-	otherFeeResponse, err := wire.DecodeArbitrationResponse(otherFeeArtifact)
-	if err != nil {
-		t.Fatal(err)
-	}
-	otherFeeReceipt, err := arbitration.UnmarshalReceipt(otherFeeResponse.ArbitrationReceiptCBOR)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// 费用字段写原值、交易签名属于另一费用。
-	mixedFee := forgeSignedReceipt(&arbitration.ArbitrationReceipt{
-		ArbitrationClaimID:                 chain.receipt.ArbitrationClaimID,
-		ArbiterAmountSatoshis:              chain.receipt.ArbiterAmountSatoshis,
-		ArbiterPaymentTransactionSignature: append([]byte(nil), otherFeeReceipt.ArbiterPaymentTransactionSignature...),
-	})
-	if _, err := f.Seller.CompleteArbitratedPayment(ctx, testFacts(testBaseTime), command(mixedFee)); err == nil {
-		t.Fatal("a transaction signature priced for another fee completed the claim")
-	}
-	// 费用字段抬高但保留原费用的交易签名。
-	inflatedFee := forgeSignedReceipt(&arbitration.ArbitrationReceipt{
-		ArbitrationClaimID:                 chain.receipt.ArbitrationClaimID,
-		ArbiterAmountSatoshis:              chain.receipt.ArbiterAmountSatoshis + 1,
-		ArbiterPaymentTransactionSignature: append([]byte(nil), chain.receipt.ArbiterPaymentTransactionSignature...),
-	})
-	if _, err := f.Seller.CompleteArbitratedPayment(ctx, testFacts(testBaseTime), command(inflatedFee)); err == nil {
-		t.Fatal("an inflated receipt fee inconsistent with its transaction signature was accepted")
+	response := marshalArbitrationResponse(t, &arbitration.ArbitrationResponse{ArbitrationReceiptCBOR: receiptCBOR, ArbiterArbitrationReceiptSignature: signature})
+	if _, err := f.Seller.CompleteArbitratedPayment(ctx, testFacts(testBaseTime), command(response)); err == nil {
+		t.Fatal("invalid candidate signature was accepted")
 	}
 
 	// 属于另一 Claim 的回执不能完成本 Claim：第二个授权使用相同资金池与序号，

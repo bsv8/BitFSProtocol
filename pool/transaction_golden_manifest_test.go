@@ -2,6 +2,7 @@ package pool
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"os"
@@ -212,7 +213,7 @@ func buildTransactionManifest(t *testing.T) *transactionGoldenManifest {
 
 	// 仲裁付费 candidate：从 Claim primitives 独立重建。
 	claimPoolSatoshis := initial.PoolOutputSatoshis
-	arbUnsigned, err := BuildArbitrationPaymentFromClaim(claimPoolSatoshis, initial.PoolLockingScript, request.RefundTemplateRaw, 7, 200, 500)
+	arbUnsigned, err := BuildArbitrationPaymentFromClaim(claimPoolSatoshis, initial.PoolLockingScript, request.RefundTemplateRaw, 7, 200)
 	if err != nil {
 		t.Fatalf("build arbitration candidate: %v", err)
 	}
@@ -339,27 +340,24 @@ func hexEncode(raw []byte) string {
 	return string(out)
 }
 
-// TestLegacyTransactionExportMatchesCurrent 独立复现交易层新旧对照证据：
-// legacy_95f5a90_transactions.json 由硬切换前提交（95f5a90）的旧 API 导出器
-// 生成；current_transactions.json 由当前唯一主 API 导出器生成。本测试用当前
-// 实现实时重算全部向量，并要求旧集合同名键全部逐字节相等（当前实现允许是
-// 超集）。任何一侧漂移都会被阻断。
+// 旧三输出退款证据必须被拒绝。当前交易向量完整比较所有字段。
 func TestLegacyTransactionExportMatchesCurrent(t *testing.T) {
 	legacy := loadFrozenMap(t, filepath.Join("testdata", "v1", "legacy_95f5a90_transactions.json"))
-	frozenCurrent := loadFrozenMap(t, filepath.Join("testdata", "v1", "current_transactions.json"))
+	frozen := loadFrozenMap(t, filepath.Join("testdata", "v1", "current_transactions.json"))
 	rebuilt := exportCurrentTransactionVectors(t)
-
-	for name, legacyHex := range legacy {
-		currentHex, ok := frozenCurrent[name]
-		if !ok {
-			t.Fatalf("vector %q missing from frozen current export", name)
-		}
-		rebuiltHex, ok := rebuilt[name]
-		if !ok {
-			t.Fatalf("vector %q missing from rebuilt export", name)
-		}
-		if legacyHex != currentHex || legacyHex != rebuiltHex {
-			t.Fatalf("transaction vector %q drifted:\n legacy %s\n frozen %s\n rebuilt %s", name, legacyHex, currentHex, rebuiltHex)
+	raw, err := hex.DecodeString(legacy["refund_template"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateRefundTemplate(raw, mustTxKey(t, 0xb1).PubKey().Compressed(), mustTxKey(t, 0x52).PubKey().Compressed(), mustTxKey(t, 0xa3).PubKey().Compressed(), 1); err == nil {
+		t.Fatal("legacy three-output refund was accepted")
+	}
+	if len(rebuilt) != len(frozen) {
+		t.Fatal("current transaction vector set differs")
+	}
+	for name, raw := range rebuilt {
+		if frozen[name] != raw {
+			t.Fatalf("transaction vector %q drifted", name)
 		}
 	}
 }

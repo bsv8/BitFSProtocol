@@ -167,7 +167,7 @@ func TestMultisigPoolV4NormalAndArbitrationDetachedSignatures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if previous.PaymentSequence != 2 || previous.ArbiterAmountSatoshis != 0 {
+	if previous.PaymentSequence != 2 {
 		t.Fatalf("opening state = %+v", previous)
 	}
 	unsigned, err := engine.BuildPaymentUpdate(PaymentUpdateInput{Opening: proof, Previous: previous, PaymentSequence: 3, SellerAmountAfterSatoshis: 1000})
@@ -224,7 +224,7 @@ func TestMultisigPoolV4NormalAndArbitrationDetachedSignatures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	arbitrationUnsigned, err := BuildArbitrationPaymentFromClaim(details.PoolOutputSatoshis, details.PoolLockingScript, proof.RefundTemplateRaw, 3, 2000, 500)
+	arbitrationUnsigned, err := BuildArbitrationPaymentFromClaim(details.PoolOutputSatoshis, details.PoolLockingScript, proof.RefundTemplateRaw, 3, 2000)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -262,15 +262,12 @@ func TestMultisigPoolV4NormalAndArbitrationDetachedSignatures(t *testing.T) {
 		if err != nil {
 			t.Fatalf("normal candidate amount %d: %v", amount, err)
 		}
-		if normal.ArbiterAmountSatoshis != 0 {
-			t.Fatalf("normal 005 candidate at amount %d carried a non-zero arbiter amount", amount)
-		}
 		parsedNormal, err := tx.NewTransactionFromBytes(normal.RawTx)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if parsedNormal.Outputs[2].Satoshis != 0 {
-			t.Fatalf("normal 005 raw output[2] = %d at amount %d, want zero", parsedNormal.Outputs[2].Satoshis, amount)
+		if len(parsedNormal.Outputs) != 2 {
+			t.Fatalf("normal payment has %d outputs", len(parsedNormal.Outputs))
 		}
 	}
 	tamperedOutpoint := *arbitrationUnsigned
@@ -322,7 +319,7 @@ func TestMultisigPoolV4NormalAndArbitrationDetachedSignatures(t *testing.T) {
 		t.Fatal(err)
 	}
 	zeroSourceTx.Inputs[0].SourceTXID = zeroSource
-	if _, err := BuildArbitrationPaymentFromClaim(details.PoolOutputSatoshis, details.PoolLockingScript, zeroSourceTx.Bytes(), 3, 2000, 500); err == nil {
+	if _, err := BuildArbitrationPaymentFromClaim(details.PoolOutputSatoshis, details.PoolLockingScript, zeroSourceTx.Bytes(), 3, 2000); err == nil {
 		t.Fatal("arbitration builder accepted an all-zero funding txid")
 	}
 	malformed, err := tx.NewTransactionFromBytes(unsigned.RawTx)
@@ -911,11 +908,11 @@ func mustPoolTermsTxID(t *testing.T, proof *OpeningProof) []byte {
 	return append([]byte(nil), details.RefundTemplateTxID[:]...)
 }
 
-// mustPaidArbitrationFixture builds the canonical paid 007 fixture: a large
+// mustFreeArbitrationFixture builds the canonical paid 007 fixture: a large
 // pool opening plus its derived Claim context, so positive-fee boundaries have
 // room to maneuver. The returned spendable value is the pool balance after the
 // refund-template miner fee.
-func mustPaidArbitrationFixture(t *testing.T) (*MultisigPoolEngine, *OpeningProof, *OpeningDetails, uint64) {
+func mustFreeArbitrationFixture(t *testing.T) (*MultisigPoolEngine, *OpeningProof, *OpeningDetails, uint64) {
 	t.Helper()
 	ctx := context.Background()
 	buyer := mustPoolTestKey(t, "11")
@@ -952,80 +949,37 @@ func mustPaidArbitrationFixture(t *testing.T) (*MultisigPoolEngine, *OpeningProo
 	if err != nil {
 		t.Fatal(err)
 	}
-	refundOutputs := refund.Outputs[0].Satoshis + refund.Outputs[1].Satoshis + refund.Outputs[2].Satoshis
+	refundOutputs := refund.Outputs[0].Satoshis + refund.Outputs[1].Satoshis
 	// spendable = pool - refund_fee = pool - (pool - refundOutputs) = refundOutputs.
 	return engine, proof, details, refundOutputs
 }
 
-func TestBuildArbitrationPaymentFromClaimPositiveFeeBoundaries(t *testing.T) {
-	_, proof, details, spendable := mustPaidArbitrationFixture(t)
-	sellerAmount := uint64(2000)
-
-	zeroFee := func() error {
-		_, err := BuildArbitrationPaymentFromClaim(details.PoolOutputSatoshis, details.PoolLockingScript, proof.RefundTemplateRaw, 3, sellerAmount, 0)
-		return err
+func TestBuildArbitrationPaymentFromClaimBalances(t *testing.T) {
+	_, proof, details, spendable := mustFreeArbitrationFixture(t)
+	for _, sellerAmount := range []uint64{2000, spendable} {
+		candidate, err := BuildArbitrationPaymentFromClaim(details.PoolOutputSatoshis, details.PoolLockingScript, proof.RefundTemplateRaw, 3, sellerAmount)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := tx.NewTransactionFromBytes(candidate.RawTx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(raw.Outputs) != 2 || raw.Outputs[0].Satoshis != spendable-sellerAmount || raw.Outputs[1].Satoshis != sellerAmount {
+			t.Fatal("arbitrated outputs do not conserve authorized amounts and the miner fee")
+		}
 	}
-	if zeroFee() == nil {
-		t.Fatal("zero arbiter fee was accepted by the success builder")
-	}
-
-	oneSat, err := BuildArbitrationPaymentFromClaim(details.PoolOutputSatoshis, details.PoolLockingScript, proof.RefundTemplateRaw, 3, sellerAmount, 1)
-	if err != nil {
-		t.Fatalf("one-sat fee candidate rejected: %v", err)
-	}
-	rawOne, err := tx.NewTransactionFromBytes(oneSat.RawTx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rawOne.Outputs[2].Satoshis != 1 || oneSat.ArbiterAmountSatoshis != 1 {
-		t.Fatalf("one-sat fee metadata mismatch: metadata %d raw %d", oneSat.ArbiterAmountSatoshis, rawOne.Outputs[2].Satoshis)
-	}
-	if rawOne.Outputs[1].Satoshis != sellerAmount || oneSat.SellerAmountSatoshis != sellerAmount {
-		t.Fatalf("seller output drifted from Buyer-authorized amount: %d", rawOne.Outputs[1].Satoshis)
-	}
-	if oneSat.BuyerAmountSatoshis != spendable-sellerAmount-1 || rawOne.Outputs[0].Satoshis != spendable-sellerAmount-1 {
-		t.Fatalf("buyer remainder = %d, want %d", oneSat.BuyerAmountSatoshis, spendable-sellerAmount-1)
-	}
-	if oneSat.BuyerAmountSatoshis+oneSat.SellerAmountSatoshis+oneSat.ArbiterAmountSatoshis+(details.PoolOutputSatoshis-spendable) != details.PoolOutputSatoshis {
-		t.Fatal("buyer + seller + arbiter + refund fee did not conserve the pool output")
-	}
-
-	// 恰好耗尽 Buyer 余额是合法边界：Buyer 输出为零但三个输出仍然存在。
-	maxFee := spendable - sellerAmount
-	exhausted, err := BuildArbitrationPaymentFromClaim(details.PoolOutputSatoshis, details.PoolLockingScript, proof.RefundTemplateRaw, 3, sellerAmount, maxFee)
-	if err != nil {
-		t.Fatalf("exactly-exhausting fee rejected: %v", err)
-	}
-	rawExhausted, err := tx.NewTransactionFromBytes(exhausted.RawTx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if exhausted.BuyerAmountSatoshis != 0 || rawExhausted.Outputs[0].Satoshis != 0 || len(rawExhausted.Outputs) != 3 {
-		t.Fatalf("exhausted buyer output = %d over %d outputs", exhausted.BuyerAmountSatoshis, len(rawExhausted.Outputs))
-	}
-
-	overByOne, err := BuildArbitrationPaymentFromClaim(details.PoolOutputSatoshis, details.PoolLockingScript, proof.RefundTemplateRaw, 3, sellerAmount, maxFee+1)
-	if !protocol.IsCode(err, protocol.CodeInsufficientBalance) || overByOne != nil {
-		t.Fatalf("fee exceeding balance by one sat = %v, want CodeInsufficientBalance", err)
-	}
-	_, hugeFeeErr := BuildArbitrationPaymentFromClaim(details.PoolOutputSatoshis, details.PoolLockingScript, proof.RefundTemplateRaw, 3, sellerAmount, ^uint64(0))
-	if !protocol.IsCode(hugeFeeErr, protocol.CodeInsufficientBalance) {
-		t.Fatalf("oversized fee error = %v, want CodeInsufficientBalance", hugeFeeErr)
-	}
-	// Seller 金额本身超过可花费余额时，无论费用多少都拒绝，不得削减修复。
-	_, overSeller := BuildArbitrationPaymentFromClaim(details.PoolOutputSatoshis, details.PoolLockingScript, proof.RefundTemplateRaw, 3, spendable+1, 1)
-	if !protocol.IsCode(overSeller, protocol.CodeInsufficientBalance) {
-		t.Fatalf("seller amount beyond spendable error = %v, want CodeInsufficientBalance", overSeller)
+	if _, err := BuildArbitrationPaymentFromClaim(details.PoolOutputSatoshis, details.PoolLockingScript, proof.RefundTemplateRaw, 3, spendable+1); !protocol.IsCode(err, protocol.CodeInsufficientBalance) {
+		t.Fatalf("seller amount beyond spendable = %v, want insufficient balance", err)
 	}
 }
 
-func TestArbitrationSignaturesBindThirdOutputAmount(t *testing.T) {
+func TestArbitrationSignaturesBindSellerAmount(t *testing.T) {
 	ctx := context.Background()
-	engine, proof, details, _ := mustPaidArbitrationFixture(t)
+	engine, proof, details, _ := mustFreeArbitrationFixture(t)
 	sellerAmount := uint64(2000)
-	fee := uint64(500)
 
-	unsigned, err := BuildArbitrationPaymentFromClaim(details.PoolOutputSatoshis, details.PoolLockingScript, proof.RefundTemplateRaw, 3, sellerAmount, fee)
+	unsigned, err := BuildArbitrationPaymentFromClaim(details.PoolOutputSatoshis, details.PoolLockingScript, proof.RefundTemplateRaw, 3, sellerAmount)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1038,38 +992,38 @@ func TestArbitrationSignaturesBindThirdOutputAmount(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, driftedFee := range []uint64{fee + 1, fee - 1} {
-		shifted, err := BuildArbitrationPaymentFromClaim(details.PoolOutputSatoshis, details.PoolLockingScript, proof.RefundTemplateRaw, 3, sellerAmount, driftedFee)
+	for _, driftedAmount := range []uint64{sellerAmount + 1, sellerAmount - 1} {
+		shifted, err := BuildArbitrationPaymentFromClaim(details.PoolOutputSatoshis, details.PoolLockingScript, proof.RefundTemplateRaw, 3, driftedAmount)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if bytes.Equal(shifted.RawTx, unsigned.RawTx) {
-			t.Fatalf("fee drift to %d produced identical candidate bytes", driftedFee)
+			t.Fatalf("seller amount drift to %d produced identical candidate bytes", driftedAmount)
 		}
 		if err := engine.VerifyArbitrationSellerPayment(shifted, sellerSignature); err == nil {
-			t.Fatalf("Seller signature survived a third-output change to %d sats", driftedFee)
+			t.Fatalf("Seller signature survived a seller-output change to %d sats", driftedAmount)
 		}
 		if err := engine.VerifyArbitrationArbiterPayment(shifted, arbiterSignature); err == nil {
-			t.Fatalf("Arbiter signature survived a third-output change to %d sats", driftedFee)
+			t.Fatalf("Arbiter signature survived a seller-output change to %d sats", driftedAmount)
 		}
 	}
 
-	// 直接篡改 raw 第三输出金额同样必须被拒绝。
+	// 直接篡改 raw 卖方输出金额同样必须被拒绝。
 	tamperedRaw := *unsigned
 	tamperedValue, err := tx.NewTransactionFromBytes(unsigned.RawTx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tamperedValue.Outputs[2].Satoshis += 1
+	tamperedValue.Outputs[1].Satoshis += 1
 	tamperedRaw.RawTx = tamperedValue.Bytes()
 	if _, err := engine.SignArbitrationArbiterPayment(ctx, &tamperedRaw, mustSigner(t, mustPoolTestKey(t, "33"))); err == nil {
 		t.Fatal("signer accepted a raw transaction whose third output was tampered")
 	}
 
-	// 元数据与 raw 不一致（错误第三输出金额）必须被拒绝。
+	// 元数据与 raw 不一致（错误卖方输出金额）必须被拒绝。
 	badMetadata := *unsigned
-	badMetadata.ArbiterAmountSatoshis++
+	badMetadata.SellerAmountSatoshis++
 	if _, err := engine.SignArbitrationSellerPayment(ctx, &badMetadata, mustSigner(t, mustPoolTestKey(t, "22"))); err == nil {
-		t.Fatal("signer accepted changed third-output metadata")
+		t.Fatal("signer accepted changed seller-output metadata")
 	}
 }

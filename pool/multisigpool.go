@@ -20,8 +20,8 @@ func unsignedFromRaw(raw []byte, details *OpeningDetails) (*UnsignedPayment, err
 	if err != nil {
 		return nil, err
 	}
-	if len(state.Inputs) != 1 || len(state.Outputs) != 3 {
-		return nil, invalid("pool state must have exactly three outputs")
+	if len(state.Inputs) != 1 || len(state.Outputs) != 2 {
+		return nil, invalid("pool state must have exactly two outputs")
 	}
 	if state.Inputs[0].SourceTXID == nil || hash32FromBytes(state.Inputs[0].SourceTXID.CloneBytes()) != details.FundingTxID || state.Inputs[0].SourceTxOutIndex != PoolOutputIndex {
 		return nil, invalid("unsigned payment does not spend the opening pool outpoint")
@@ -30,5 +30,5 @@ func unsignedFromRaw(raw []byte, details *OpeningDetails) (*UnsignedPayment, err
 	if state.Inputs[0].UnlockingScript != nil && len(state.Inputs[0].UnlockingScript.Bytes()) != 0 {
 		return nil, invalid("arbitration candidate must have an empty unlocking script")
 	}
-	return &UnsignedPayment{RefundTemplateTxID: details.RefundTemplateTxID, RawTx: state.Bytes(), PaymentSequence: state.Inputs[0].SequenceNumber, BuyerAmountSatoshis: state.Outputs[0].Satoshis, SellerAmountSatoshis: state.Outputs[1].Satoshis, ArbiterAmountSatoshis: state.Outputs[2].Satoshis, PoolOutputSatoshis: details.PoolOutputSatoshis, PoolLockingScript: append([]byte(nil), details.PoolLockingScript...)}, nil
+	return &UnsignedPayment{RefundTemplateTxID: details.RefundTemplateTxID, RawTx: state.Bytes(), PaymentSequence: state.Inputs[0].SequenceNumber, BuyerAmountSatoshis: state.Outputs[0].Satoshis, SellerAmountSatoshis: state.Outputs[1].Satoshis, PoolOutputSatoshis: details.PoolOutputSatoshis, PoolLockingScript: append([]byte(nil), details.PoolLockingScript...)}, nil
 }

@@ -117,7 +117,7 @@ function validateClaim (raw: Uint8Array): void {
     throw error
   }
 }
-function validateReceipt (raw: Uint8Array): void { const value = child(raw, 9, 'arbitration_receipt_cbor', 3); hash(value[0], 9, 'arbitration_claim_id'); if (uint(value[1], 9, 'arbiter_amount_satoshis') === 0n) invalid(9, 'arbiter_amount_satoshis', '仲裁费必须为正数'); signature(value[2], 9, 'arbiter_payment_signature') }
+function validateReceipt (raw: Uint8Array): void { const value = child(raw, 9, 'arbitration_receipt_cbor', 2); hash(value[0], 9, 'arbitration_claim_id'); signature(value[1], 9, 'arbiter_payment_signature') }
 function validateRetrievalRequest (raw: Uint8Array): void { const value = child(raw, 10, 'content_retrieval_request_cbor', 2); nonzeroHash(value[0], 10, 'arbitration_claim_id'); const nonce = sized(value[1], 32, 10, 'retrieval_nonce'); if (nonce.every(byte => byte === 0)) invalid(10, 'retrieval_nonce', 'nonce 禁止全零') }
 
 function validateRetrievalResponse (value: CBORValue[]): void {

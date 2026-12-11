@@ -45,7 +45,7 @@ func (workflow *workflow) PublicKey() []byte {
 }
 
 // SignPreparedArbitration 是先持久化后的签名步骤：从冻结的 exact Kind 8 字节
-// 独立重建交易与 digest，重新比较 Claim ID、费用、角色
+// 独立重建交易与 digest，重新比较 Claim ID、角色
 // 与 candidate，然后按固定顺序签名——先仲裁交易签名，再编码
 // 回执，最后生成并自验统一回执消息签名。绝不信任缓存的 mutable candidate。
 func (workflow *workflow) SignPreparedArbitration(ctx context.Context, prepared *preparedArbitration) (wire.Artifact, error) {
@@ -56,7 +56,7 @@ func (workflow *workflow) SignPreparedArbitration(ctx context.Context, prepared 
 	if ctx == nil {
 		return wire.Artifact{}, protocol.Errorf(op, protocol.CodeCanceled, 9, "ctx", "a non-nil context is required")
 	}
-	if prepared == nil || prepared.request == nil || prepared.claim == nil || prepared.unsigned == nil || len(prepared.arbitrationClaimID) != sha256.Size || prepared.arbiterAmountSatoshis == 0 {
+	if prepared == nil || prepared.request == nil || prepared.claim == nil || prepared.unsigned == nil || len(prepared.arbitrationClaimID) != sha256.Size {
 		return wire.Artifact{}, protocol.Errorf(op, protocol.CodeInvalidEvidence, 9, "prepared", "prepared arbitration is required")
 	}
 	if err := ctx.Err(); err != nil {
@@ -68,8 +68,8 @@ func (workflow *workflow) SignPreparedArbitration(ctx context.Context, prepared 
 	// Everything below derives from the revalidated request bytes alone; the
 	// cached Claim is never trusted for signing so tampering with any cached
 	// structure cannot steer transaction construction.
-	frozenFeeSatoshis := prepared.arbiterAmountSatoshis
-	freshClaim, _, _, rebuilt, freshClaimID, freshAuthID, keys, err := arbitration.ValidateRequestEvidence(arbitration.CloneRequest(prepared.request), uint64(frozenFeeSatoshis))
+
+	freshClaim, _, _, rebuilt, freshClaimID, freshAuthID, keys, err := arbitration.ValidateRequestEvidence(arbitration.CloneRequest(prepared.request))
 	if err != nil {
 		return wire.Artifact{}, err
 	}
@@ -79,16 +79,16 @@ func (workflow *workflow) SignPreparedArbitration(ctx context.Context, prepared 
 	if freshClaimID != prepared.arbitrationClaimID || freshAuthID != prepared.paymentAuthorizationID {
 		return wire.Artifact{}, protocol.Errorf(op, protocol.CodeStateConflict, 9, "claim_id", "prepared arbitration evidence changed")
 	}
-	if rebuilt.ArbiterAmountSatoshis != uint64(frozenFeeSatoshis) || !equalUnsigned(rebuilt, prepared.unsigned) {
+	if !equalUnsigned(rebuilt, prepared.unsigned) {
 		return wire.Artifact{}, protocol.Errorf(op, protocol.CodeStateConflict, 9, "unsigned_candidate", "prepared candidate changed")
 	}
-	// 离线仲裁只验证证据与费用。退款已可执行不使证据失效；链上花费竞争由
+	// 离线仲裁只验证证据与结算金额。退款已可执行不使证据失效；链上花费竞争由
 	// 交易广播方承担，仲裁方不伪造高度也不查询 UTXO。
 	exactRequest, err := arbitration.MarshalRequest(prepared.request)
 	if err != nil {
 		return wire.Artifact{}, err
 	}
-	if !bytes.Equal(preparedEvidenceCommitment(exactRequest, prepared.arbitrationClaimID[:], uint64(frozenFeeSatoshis), rebuilt), prepared.evidenceCommitment) {
+	if !bytes.Equal(preparedEvidenceCommitment(exactRequest, prepared.arbitrationClaimID[:], rebuilt), prepared.evidenceCommitment) {
 		return wire.Artifact{}, protocol.Errorf(op, protocol.CodeStateConflict, 9, "evidence_commitment", "prepared evidence commitment changed")
 	}
 	engine, err := pool.NewMultisigPoolEngineFromPoolLockingScript(freshClaim.PoolOutputLockingScript)
@@ -104,8 +104,8 @@ func (workflow *workflow) SignPreparedArbitration(ctx context.Context, prepared 
 		return wire.Artifact{}, fmt.Errorf("verify arbitration transaction signature: %w", err)
 	}
 	receipt := &arbitration.ArbitrationReceipt{
-		ArbitrationClaimID:                 prepared.arbitrationClaimID,
-		ArbiterAmountSatoshis:              uint64(frozenFeeSatoshis),
+		ArbitrationClaimID: prepared.arbitrationClaimID,
+
 		ArbiterPaymentTransactionSignature: append([]byte(nil), arbiterTransactionSignature...),
 	}
 	receiptCBOR, err := arbitration.MarshalReceipt(receipt)

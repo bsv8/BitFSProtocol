@@ -27,18 +27,6 @@ import (
 	"github.com/bsv8/BitFSProtocol/wire"
 )
 
-// demoFeePolicy 是应用层计费策略示例：按 exact ContentPayloadsCBOR 长度阶梯
-// 计费。SDK 只验证正数与余额，不注入费率策略。
-func demoFeePolicy(payloadCBORBytes int) uint64 {
-	const baseFeeSat = 100
-	const satPerKiB = 50
-	kib := (payloadCBORBytes + 1023) / 1024
-	if kib < 1 {
-		kib = 1
-	}
-	return baseFeeSat + uint64(kib)*satPerKiB
-}
-
 // custodyRecord 是应用侧 007 托管记录：exact Kind 8 原始字节与 exact canonical
 // Kind 9。真实应用应在 PrepareArbitration 之后、SignPreparedArbitration 之前
 // 原子持久化；签名完成后把响应字节追加到同一记录。
@@ -75,21 +63,11 @@ func main() {
 	}
 	rawKind8 := rawKind8Artifact.Bytes()
 
-	// 展示层解码 payload bundle 长度用于计费。
-	deliveryArtifact, err := wire.ParseAs(wire.ContentDelivery, round.Kind6Raw)
-	if err != nil {
-		fail(err)
-	}
-	deliveryDTO, err := wire.DecodeContentDelivery(deliveryArtifact)
-	if err != nil {
-		fail(err)
-	}
-
 	// 应用侧托管：先原子持久化 exact Kind 8（此时还没有 Kind 9）。
 	store := &custodyRecord{requestBytes: append([]byte(nil), rawKind8...)}
 	debug("[arbiter] exact Kind 8 persisted; record is CustodyPrepared (no Kind 9 yet)")
 
-	prepared, err := arbiter.PrepareArbitration(rawKind8, protocol.Satoshis(demoFeePolicy(len(deliveryDTO.ContentPayloadsCBOR))))
+	prepared, err := arbiter.PrepareArbitration(rawKind8)
 	if err != nil {
 		fail(fmt.Errorf("arbiter.PrepareArbitration: %w", err))
 	}

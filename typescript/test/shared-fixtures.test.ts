@@ -3,14 +3,8 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { secp256k1 } from '@noble/curves/secp256k1.js'
 import { sha256 } from '@noble/hashes/sha2.js'
-import { PrivateKey, Transaction, UnlockingScript } from '@bsv/sdk'
-import {
-  buildArbitratedPoolLock, generateKGoStyle,
-  mergeArbitratedPoolBuyerSellerSignatures, mergeArbitratedPoolSellerArbiterSignatures,
-  Protocol as PoolProtocol, Version as PoolVersion,
-  buildArbitratedPoolOpeningState, buildArbitratedPoolState,
-  signArbitratedPoolAsArbiter, signArbitratedPoolAsBuyer, signArbitratedPoolAsSeller
-} from 'keymaster-multisig-pool'
+import { LockingScript, PrivateKey, Transaction, UnlockingScript } from '@bsv/sdk'
+import { buildArbitratedPoolLock, generateKGoStyle } from 'keymaster-multisig-pool'
 import { encodeUvarintFrame } from 'bitcoin-libp2p/stream'
 import { describe, expect, it } from 'vitest'
 import { decodeCanonical, encodeCanonical, type CBORValue } from '../src/cbor.js'
@@ -284,7 +278,7 @@ it('Kind 8 在解析退款交易前拒绝超长 Claim 子字段', () => {
 it('买方关池验收拒绝 Seller+Arbiter 的 final 交易', async () => {
   const opening = fixtureOpening()
   const engine = new MultisigPoolEngine({ buyerPublicKey: opening.buyerPublicKey, sellerPublicKey: opening.sellerPublicKey, arbiterPublicKey: opening.arbiterPublicKey })
-  const unsigned = await engine.buildState({ previousRaw: paymentMerged, poolOutputSatoshis: 20000, paymentSequence: 0xffffffff, sellerAmountSatoshis: 150, arbiterAmountSatoshis: 500, minerFeeRateSatoshisPerKilobyte: 1, lockTime: 0xffffffff })
+  const unsigned = await engine.buildState({ previousRaw: paymentMerged, poolOutputSatoshis: 20000, paymentSequence: 0xffffffff, sellerAmountSatoshis: 150, minerFeeRateSatoshisPerKilobyte: 1, lockTime: 0xffffffff })
   const sellerSignature = await engine.signRole(seller, 'seller', unsigned, 20000n)
   const arbiterSignature = await engine.signRole(arbiter, 'arbiter', unsigned, 20000n)
   const finalArbitration = engine.mergeSellerArbiter(unsigned, 20000, sellerSignature, arbiterSignature)
@@ -373,53 +367,41 @@ describe('Go 与 TypeScript 共享 wire 真值', () => {
     }
   })
 
-  it('TypeScript MultisigPool v4 从固定输入重建全部 Go 交易真值', async () => {
+  it('TypeScript 重建 Go 的退款、付款、关池和仲裁交易字节', async () => {
     const find = (name: string): TransactionManifest['entries'][number] => transactionManifest.entries.find(entry => entry.name === name)!
-    const buyerKey = PrivateKey.fromHex('b1'.repeat(32))
-    const sellerKey = PrivateKey.fromHex('52'.repeat(32))
-    const arbiterKey = PrivateKey.fromHex('a3'.repeat(32))
-    const roles = { buyer: buyerKey.toPublicKey(), seller: sellerKey.toPublicKey(), arbiter: arbiterKey.toPublicKey() }
+    const buyerKey = new TestSigner(0xb1)
+    const sellerKey = new TestSigner(0x52)
+    const arbiterKey = new TestSigner(0xa3)
+    const engine = new MultisigPoolEngine({ buyerPublicKey: buyerKey.publicKey(), sellerPublicKey: sellerKey.publicKey(), arbiterPublicKey: arbiterKey.publicKey() })
     const funding = new Transaction()
     funding.addInput({ sourceTXID: '01'.repeat(32), sourceOutputIndex: 0, sequence: 0xffffffff, unlockingScript: new UnlockingScript() })
-    funding.addOutput({ satoshis: 20000, lockingScript: buildArbitratedPoolLock(roles) })
+    funding.addOutput({ satoshis: 20000, lockingScript: LockingScript.fromBinary(Array.from(engine.lockingScript())) })
+    const refund = await engine.buildOpeningState(Uint8Array.from(funding.toBinary()), 20000, 800000, 1)
+    expect(toHex(refund)).toBe(find('refund_template').raw_hex)
+    const buyerRefund = await engine.signRole(buyerKey, 'buyer', refund, 20000n)
+    const sellerRefund = await engine.signRole(sellerKey, 'seller', refund, 20000n)
+    expect(toHex(buyerRefund)).toBe(find('opening_buyer_signature').signature_der_hex)
+    expect(toHex(sellerRefund)).toBe(find('opening_seller_signature').signature_der_hex)
+    const refundMerged = engine.mergeBuyerSeller(refund, 20000, buyerRefund, sellerRefund)
+    expect(toHex(refundMerged)).toBe(find('refund_merged').raw_hex)
 
-    const refundTemplate = await buildArbitratedPoolOpeningState(funding, 20000, roles, 800000, 1)
-    expect(refundTemplate.toHex()).toBe(find('refund_template').raw_hex)
-    const buyerRefund = signArbitratedPoolAsBuyer(refundTemplate, 20000, roles, buyerKey)
-    const sellerRefund = signArbitratedPoolAsSeller(refundTemplate, 20000, roles, sellerKey)
-    expect(Buffer.from(buyerRefund).toString('hex')).toBe(find('opening_buyer_signature').signature_der_hex)
-    expect(Buffer.from(sellerRefund).toString('hex')).toBe(find('opening_seller_signature').signature_der_hex)
-    const refundMerged = mergeArbitratedPoolBuyerSellerSignatures(refundTemplate, 20000, roles, buyerRefund, sellerRefund)
-    expect(refundMerged.toHex()).toBe(find('refund_merged').raw_hex)
+    const payment = await engine.buildState({ previousRaw: refundMerged, poolOutputSatoshis: 20000, paymentSequence: 3, sellerAmountSatoshis: 100, minerFeeRateSatoshisPerKilobyte: 1 })
+    expect(toHex(payment)).toBe(find('payment_unsigned').raw_hex)
+    const buyerPayment = await engine.signRole(buyerKey, 'buyer', payment, 20000n)
+    expect(toHex(buyerPayment)).toBe(find('payment_buyer_signature').signature_der_hex)
+    const paid = engine.mergeBuyerSeller(payment, 20000, buyerPayment, await engine.signRole(sellerKey, 'seller', payment, 20000n))
+    expect(toHex(paid)).toBe(find('payment_merged').raw_hex)
+    const close = await engine.buildState({ previousRaw: paid, poolOutputSatoshis: 20000, paymentSequence: 0xffffffff, sellerAmountSatoshis: 150, lockTime: 0xffffffff, minerFeeRateSatoshisPerKilobyte: 1 })
+    expect(toHex(close)).toBe(find('close_unsigned').raw_hex)
+    const closed = engine.mergeBuyerSeller(close, 20000, await engine.signRole(buyerKey, 'buyer', close, 20000n), await engine.signRole(sellerKey, 'seller', close, 20000n))
+    expect(toHex(closed)).toBe(find('close_merged').raw_hex)
 
-    const build = (previousState: Transaction, sequence: number, sellerAmount: number, arbiterAmount: number) => buildArbitratedPoolState({
-      protocol: PoolProtocol, version: PoolVersion, previousState, sequence, sellerAmount, arbiterAmount,
-      poolAmount: 20000, roles, feeRate: 1
-    })
-    const payment = await build(refundMerged, 3, 100, 0)
-    expect(payment.toHex()).toBe(find('payment_unsigned').raw_hex)
-    const buyerPayment = signArbitratedPoolAsBuyer(payment, 20000, roles, buyerKey)
-    expect(Buffer.from(buyerPayment).toString('hex')).toBe(find('payment_buyer_signature').signature_der_hex)
-    const sellerPayment = signArbitratedPoolAsSeller(payment, 20000, roles, sellerKey)
-    const paymentMergedTx = mergeArbitratedPoolBuyerSellerSignatures(payment, 20000, roles, buyerPayment, sellerPayment)
-    expect(paymentMergedTx.toHex()).toBe(find('payment_merged').raw_hex)
-
-    const close = await buildArbitratedPoolState({
-      protocol: PoolProtocol, version: PoolVersion, previousState: paymentMergedTx, sequence: 0xffffffff,
-      lockTime: 0xffffffff, sellerAmount: 150, arbiterAmount: 0, poolAmount: 20000, roles, feeRate: 1
-    })
-    expect(close.toHex()).toBe(find('close_unsigned').raw_hex)
-    const closeMerged = mergeArbitratedPoolBuyerSellerSignatures(close, 20000, roles,
-      signArbitratedPoolAsBuyer(close, 20000, roles, buyerKey), signArbitratedPoolAsSeller(close, 20000, roles, sellerKey))
-    expect(closeMerged.toHex()).toBe(find('close_merged').raw_hex)
-
-    const arbitration = await build(refundMerged, 7, 200, 500)
-    expect(arbitration.toHex()).toBe(find('arbitration_candidate').raw_hex)
-    const arbitrationSeller = signArbitratedPoolAsSeller(arbitration, 20000, roles, sellerKey)
-    expect(Buffer.from(arbitrationSeller).toString('hex')).toBe(find('arbitration_seller_signature').signature_der_hex)
-    const arbitrationMerged = mergeArbitratedPoolSellerArbiterSignatures(arbitration, 20000, roles, arbitrationSeller,
-      signArbitratedPoolAsArbiter(arbitration, 20000, roles, arbiterKey))
-    expect(arbitrationMerged.toHex()).toBe(find('arbitration_merged').raw_hex)
+    const candidate = buildArbitrationCandidate({ poolOutputSatoshis: 20000n, refundTemplateRaw: refund, paymentSequence: 7n, sellerAmountSatoshis: 200n })
+    expect(toHex(candidate)).toBe(find('arbitration_candidate').raw_hex)
+    const arbitrationSeller = await engine.signRole(sellerKey, 'seller', candidate, 20000n)
+    expect(toHex(arbitrationSeller)).toBe(find('arbitration_seller_signature').signature_der_hex)
+    const merged = engine.mergeSellerArbiter(candidate, 20000, arbitrationSeller, await engine.signRole(arbiterKey, 'arbiter', candidate, 20000n))
+    expect(toHex(merged)).toBe(find('arbitration_merged').raw_hex)
   })
 
   it('公开 PoolEngine 通过受约束 Signer 重建并合并共享付款真值', async () => {
@@ -444,7 +426,7 @@ describe('Go 与 TypeScript 共享 wire 真值', () => {
     const findTransaction = (name: string): TransactionManifest['entries'][number] => transactionManifest.entries.find(entry => entry.name === name)!
     const candidateInput = {
       poolOutputSatoshis: 20000n, refundTemplateRaw: hex(findTransaction('refund_template').raw_hex!),
-      paymentSequence: 7n, sellerAmountSatoshis: 200n, arbiterAmountSatoshis: 500n
+      paymentSequence: 7n, sellerAmountSatoshis: 200n
     }
     const rebuilt = buildArbitrationCandidate(candidateInput)
     expect(Buffer.from(rebuilt).toString('hex')).toBe(findTransaction('arbitration_candidate').raw_hex)
@@ -750,16 +732,22 @@ describe('角色纯函数跨语言真值（fixtures/role-v1.json）', () => {
     }, noSignForLockTime)).rejects.toMatchObject({ code: 'invalid_evidence' })
     expect(noSignForLockTime.calls).toBe(0)
 
-    const arbiterCloseCandidate = await closeEngine.buildState({
+    const closeBytes = await closeEngine.buildState({
       previousRaw: payment.rawTransaction,
       poolOutputSatoshis: roleFixture.pool_output_satoshis,
       paymentSequence: 0xffffffff,
       sellerAmountSatoshis: 150,
-      arbiterAmountSatoshis: 1,
       minerFeeRateSatoshisPerKilobyte: 1,
       lockTime: 0xffffffff
     })
-    const arbiterCloseBuyerSignature = await closeEngine.signRole(buyer, 'buyer', arbiterCloseCandidate, BigInt(roleFixture.pool_output_satoshis))
+    const closeTransaction = Transaction.fromBinary(Array.from(closeBytes))
+    const legacyClose = new Transaction(closeTransaction.version, closeTransaction.inputs, [
+      ...closeTransaction.outputs, { satoshis: 1, lockingScript: closeTransaction.outputs[0]!.lockingScript }
+    ], closeTransaction.lockTime)
+    const arbiterCloseCandidate = Uint8Array.from(legacyClose.toBinary())
+    const legacyCloseDigest = forkIDAllDigest(arbiterCloseCandidate, 0, BigInt(roleFixture.pool_output_satoshis), closeEngine.lockingScript())
+    const signature = await buyer.sign({ purpose: "transaction", wireKind: 0, digest: legacyCloseDigest })
+    const arbiterCloseBuyerSignature = Uint8Array.from([...signature, 0x41])
     const noSignForArbiter = new FixtureSigner('22')
     await expect(completeSellerClose(roleFacts, {
       pool: payment.pool, unsignedRaw: arbiterCloseCandidate, buyerSignature: arbiterCloseBuyerSignature
@@ -820,7 +808,7 @@ describe('角色纯函数跨语言真值（fixtures/role-v1.json）', () => {
     expect(toHex(claim.outbound.bytes())).toBe(roleFixture.arbitration.kind8_hex)
     expect(toHex(claim.claimID)).toBe(roleFixture.arbitration.claim_id)
 
-    const prepared = prepareArbiterArbitration(claim.outbound.bytes(), 500n)
+    const prepared = prepareArbiterArbitration(claim.outbound.bytes())
     const signed = await signArbiterPreparedArbitration(prepared, arbiter)
     expect(toHex(signed.outbound.bytes())).toBe(roleFixture.arbitration.kind9_hex)
 
@@ -1038,12 +1026,14 @@ describe('角色纯函数跨语言真值（fixtures/role-v1.json）', () => {
     expect(countingBuyer.calls).toBe(0)
 
     const countingArbiter = new FixtureSigner('33')
-    const tamperedPrepared = { rawKind8: kind8, candidateRaw: flipLastByte(outer(kind8)[2] as Uint8Array), arbitrationClaimID: hex(roleFixture.arbitration.claim_id), feeSatoshis: 500n }
+    const tamperedPrepared = { rawKind8: kind8, candidateRaw: flipLastByte(outer(kind8)[2] as Uint8Array), arbitrationClaimID: hex(roleFixture.arbitration.claim_id) }
     await expect(signArbiterPreparedArbitration(tamperedPrepared, countingArbiter)).rejects.toMatchObject({ code: 'state_conflict' })
     expect(countingArbiter.calls).toBe(0)
 
-    expect(() => prepareArbiterArbitration(kind9, 500n)).toThrowError(expect.objectContaining({ code: 'unsupported_kind' }))
-    expect(() => prepareArbiterArbitration(kind8, 0n)).toThrowError(expect.objectContaining({ code: 'invalid_evidence' }))
+    expect(() => prepareArbiterArbitration(kind9)).toThrowError(expect.objectContaining({ code: 'unsupported_kind' }))
+    const receipt = outer(outer(kind9)[2] as Uint8Array)
+    const legacyPaidReceipt = encodeCanonical([receipt[0]!, 500n, receipt[1]!])
+    expect(() => parse(encodeCanonical([1n, 9n, legacyPaidReceipt, outer(kind9)[3]!]))).toThrowError()
     expect(() => authenticateArbiterRetrieval(encodeCanonical([1n, 10n, encodeCanonical([outer(outer(kind10)[2] as Uint8Array)[0]!, new Uint8Array(32)]), copy(outer(kind10)[3] as Uint8Array)]), kind8)).toThrowError(expect.objectContaining({ code: 'invalid_evidence' }))
     await expect(buildBuyerMaturedRefund(roleFacts, buyerPaidEvidence())).rejects.toMatchObject({ code: 'not_matured' })
   })

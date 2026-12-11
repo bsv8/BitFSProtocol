@@ -176,8 +176,8 @@ func ValidateCloseTransactionRaw(raw []byte) error {
 	if err != nil {
 		return err
 	}
-	if len(parsed.Inputs) != 1 || len(parsed.Outputs) != 3 {
-		return protocol.Errorf("pool.ValidateCloseTransactionRaw", protocol.CodeInvalidEvidence, 0, "close_transaction_raw", "close transaction must have one input and three outputs")
+	if len(parsed.Inputs) != 1 || len(parsed.Outputs) != 2 {
+		return protocol.Errorf("pool.ValidateCloseTransactionRaw", protocol.CodeInvalidEvidence, 0, "close_transaction_raw", "close transaction must have one input and two outputs")
 	}
 	return nil
 }

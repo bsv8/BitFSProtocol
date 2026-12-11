@@ -332,7 +332,7 @@ func buildRoleFixture(t *testing.T) *roleFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prepared, err := arbiter.PrepareArbitration(kind8.Bytes(), protocol.Satoshis(500))
+	prepared, err := arbiter.PrepareArbitration(kind8.Bytes())
 	if err != nil {
 		t.Fatal(err)
 	}

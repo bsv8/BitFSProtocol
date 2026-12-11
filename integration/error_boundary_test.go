@@ -93,11 +93,9 @@ func TestPublicRoleErrorsAlwaysClassified(t *testing.T) {
 
 	// ---- arbiter ----
 	a := f.Arbiter
-	_, err = a.PrepareArbitration(protocol.Facts{}, junk, 1)
+	_, err = a.PrepareArbitration(protocol.Facts{}, junk)
 	assertCode("arbiter.PrepareArbitration junk kind8", err)
 	{
-		_, err = a.PrepareArbitration(testFacts(testBaseTime), junk, 0)
-		assertCode("arbiter.PrepareArbitration zero fee", err)
 		_, err = a.SignPreparedArbitration(ctx, protocol.Facts{}, nil)
 		assertCode("arbiter.SignPreparedArbitration nil prepared", err)
 		err = a.AuthenticateRetrieval(junk, junk)

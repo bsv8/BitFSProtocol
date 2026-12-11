@@ -23,21 +23,6 @@ import (
 	"github.com/bsv8/BitFSProtocol/wire"
 )
 
-// demoFeePolicy 是应用层的确定性演示计费策略：按仲裁方收到的 exact
-// ContentPayloadsCBOR 长度阶梯计费（整数运算，无浮点）。它只属于本 demo
-// 应用，不是 SDK 的自动费率；生产应用应替换为自己的报价服务或价目表。
-//
-//	fee = baseFeeSat + ceil(payloadCBORBytes / 1024) * satPerKiB
-func demoFeePolicy(payloadCBORBytes int) uint64 {
-	const baseFeeSat = 100
-	const satPerKiB = 50
-	kib := (payloadCBORBytes + 1023) / 1024
-	if kib < 1 {
-		kib = 1
-	}
-	return baseFeeSat + uint64(kib)*satPerKiB
-}
-
 func main() {
 	if err := demoenv.Load(); err != nil {
 		fail(err)
@@ -67,7 +52,6 @@ func main() {
 	}
 	rawKind8 := kind8Artifact.Bytes() // 应用先持久化 exact Kind 8 再发送
 
-	// 展示层解码 payload bundle 长度用于计费与字节比对演示。
 	deliveryArtifact, err := wire.ParseAs(wire.ContentDelivery, round.Kind6Raw)
 	if err != nil {
 		fail(err)
@@ -76,12 +60,9 @@ func main() {
 	if err != nil {
 		fail(err)
 	}
-
-	debug("[arbiter] fee policy: %d payload-CBOR bytes -> %d satoshis", len(deliveryDTO.ContentPayloadsCBOR), demoFeePolicy(len(deliveryDTO.ContentPayloadsCBOR)))
-	fee := protocol.Satoshis(demoFeePolicy(len(deliveryDTO.ContentPayloadsCBOR)))
 	// PrepareArbitration 完整验证但绝不签名；应用必须在 Sign 之前先持久化
 	// exact 托管证据（Kind 8 原始字节、Claim ID、冻结费用与 payload bundle）。
-	prepared, err := arbiter.PrepareArbitration(rawKind8, fee)
+	prepared, err := arbiter.PrepareArbitration(rawKind8)
 	if err != nil {
 		fail(fmt.Errorf("arbiter.PrepareArbitration: %w", err))
 	}
@@ -91,22 +72,20 @@ func main() {
 	custodyClaimID := prepared.ArbitrationClaimID
 	// 演示应用侧托管记录：真实实现应在数据库唯一键下原子写入这些字段。
 	type custodyRecord struct {
-		RequestBytes          []byte
-		ArbitrationClaimID    protocol.ArbitrationClaimID
-		ArbiterAmountSatoshis uint64
-		ResponseBytes         []byte // 签名后追加，只追加不覆盖
+		RequestBytes       []byte
+		ArbitrationClaimID protocol.ArbitrationClaimID
+		ResponseBytes      []byte // 签名后追加，只追加不覆盖
 	}
 	custodyKey := hex.EncodeToString(custodyClaimID[:])
 	custody := map[string]*custodyRecord{custodyKey: {
-		RequestBytes:          append([]byte(nil), prepared.RawKind8...),
-		ArbitrationClaimID:    custodyClaimID,
-		ArbiterAmountSatoshis: uint64(prepared.FeeSatoshis),
+		RequestBytes:       append([]byte(nil), prepared.RawKind8...),
+		ArbitrationClaimID: custodyClaimID,
 	}}
 	saved := custody[custodyKey]
-	if saved == nil || len(saved.RequestBytes) == 0 || saved.ArbiterAmountSatoshis == 0 {
+	if saved == nil || len(saved.RequestBytes) == 0 {
 		fail(fmt.Errorf("persist arbitration custody: record missing"))
 	}
-	debug("[arbiter] persisted exact Kind 8 bytes under claim id %s with frozen fee %d; SignPreparedArbitration independently rebuilds and signs", custodyClaimID.String(), saved.ArbiterAmountSatoshis)
+	debug("[arbiter] persisted exact Kind 8 bytes under claim id %s; SignPreparedArbitration independently rebuilds and signs", custodyClaimID.String())
 
 	signed, err := arbiter.SignPreparedArbitration(ctx, *prepared, f.ArbiterSigner)
 	if err != nil {
@@ -137,7 +116,6 @@ func main() {
 	debug("[accepted] sequence: %d", accepted.PaymentSequence)
 	debug("[accepted] buyer amount: %d satoshis", accepted.BuyerAmountSatoshis)
 	debug("[accepted] seller amount: %d satoshis", accepted.SellerAmountSatoshis)
-	debug("[accepted] arbiter amount: %d satoshis", accepted.ArbiterAmountSatoshis)
 	fmt.Printf("ARBITRATION_REQUEST_HEX=%s\n", hex.EncodeToString(rawKind8))
 	fmt.Printf("ARBITRATION_RESPONSE_HEX=%s\n", hex.EncodeToString(rawKind9))
 	fmt.Printf("ARBITRATED_TX_HEX=%s\n", hex.EncodeToString(arbitratedTx.RawTx()))

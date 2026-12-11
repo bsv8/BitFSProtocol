@@ -19,8 +19,6 @@ import (
 	"github.com/bsv8/BitFSProtocol/wire"
 )
 
-const testArbitrationFeeSat uint64 = 500
-
 // testFacts 返回满足托管门控的显式事实：Now 必须早于证据默认的一小时后交付
 // 截止时间；BlockHeight 非零以满足退款模板到期比较所需的高度事实。
 func testFacts() protocol.Facts {
@@ -93,19 +91,12 @@ func TestPrepareThenSignProducesCustodyReceiptAndTransactionEvidence(t *testing.
 		t.Fatal(err)
 	}
 	facts := testFacts()
-	prepared, err := workflow.PrepareArbitration(facts, rawKind8, protocol.Satoshis(testArbitrationFeeSat))
+	prepared, err := workflow.PrepareArbitration(facts, rawKind8)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(prepared.ArbitrationClaimID()) != sha256.Size || len(prepared.PaymentAuthorizationID()) != sha256.Size {
 		t.Fatal("prepared commitments are incomplete")
-	}
-	if prepared.FeeSatoshis() != protocol.Satoshis(testArbitrationFeeSat) {
-		t.Fatalf("prepared fee drifted: %d", prepared.FeeSatoshis())
-	}
-	unsigned := mustUnsignedForPrepared(t, prepared)
-	if unsigned.ArbiterAmountSatoshis != testArbitrationFeeSat {
-		t.Fatalf("unsigned candidate fee = %d, want %d", unsigned.ArbiterAmountSatoshis, testArbitrationFeeSat)
 	}
 	requestCopy := prepared.Request()
 	requestCopy.ArbitrationClaimCBOR[0] ^= 1
@@ -122,8 +113,8 @@ func TestPrepareThenSignProducesCustodyReceiptAndTransactionEvidence(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if receipt.ArbitrationClaimID != prepared.ArbitrationClaimID() || receipt.ArbiterAmountSatoshis != uint64(prepared.FeeSatoshis()) || !bytes.Equal(receipt.ArbiterPaymentTransactionSignature, signedTxSignature(response)) {
-		t.Fatal("receipt did not preserve the frozen Claim ID, fee, and transaction signature")
+	if receipt.ArbitrationClaimID != prepared.ArbitrationClaimID() || !bytes.Equal(receipt.ArbiterPaymentTransactionSignature, signedTxSignature(response)) {
+		t.Fatal("receipt did not preserve the Claim ID and transaction signature")
 	}
 	if err := protocol.VerifyWireDocument(evidence.keys[2].PubKey().Compressed(), protocol.WireVersion, 9, response.ArbitrationReceiptCBOR, response.ArbiterArbitrationReceiptSignature); err != nil {
 		t.Fatal(err)
@@ -141,7 +132,7 @@ func TestPrepareThenSignProducesCustodyReceiptAndTransactionEvidence(t *testing.
 // 未签名 candidate（UnsignedPayment getter 已删除，重建是唯一只读入口）。
 func mustUnsignedForPrepared(t *testing.T, prepared *arbiter.PreparedArbitration) *pool.UnsignedPayment {
 	t.Helper()
-	_, _, _, unsigned, _, _, _, err := arbitration.ValidateRequestEvidence(prepared.Request(), uint64(prepared.FeeSatoshis()))
+	_, _, _, unsigned, _, _, _, err := arbitration.ValidateRequestEvidence(prepared.Request())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,7 +179,7 @@ func TestPrepareRejectsWrongArbiterBeforeCustody(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prepared, err := wrongArbiter.PrepareArbitration(testFacts(), rawKind8, protocol.Satoshis(testArbitrationFeeSat))
+	prepared, err := wrongArbiter.PrepareArbitration(testFacts(), rawKind8)
 	if err == nil {
 		t.Fatal("wrong arbiter received custody evidence")
 	}
@@ -197,28 +188,6 @@ func TestPrepareRejectsWrongArbiterBeforeCustody(t *testing.T) {
 	}
 	if prepared != nil {
 		t.Fatal("wrong arbiter returned prepared evidence")
-	}
-}
-
-func TestPrepareRejectsZeroFeeBeforeAnyEvidenceWork(t *testing.T) {
-	evidence := makeArbitrationEvidence(t)
-	workflow := mustArbiterWorkflow(t)
-	rawKind8, err := arbitration.MarshalRequest(evidence.request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	prepared, err := workflow.PrepareArbitration(testFacts(), rawKind8, 0)
-	if err == nil {
-		t.Fatal("zero arbitration fee was accepted by PrepareArbitration")
-	}
-	if !protocol.IsCode(err, protocol.CodeInvalidEvidence) {
-		t.Fatalf("zero-fee error = %v, want invalid_evidence", err)
-	}
-	if prepared != nil {
-		t.Fatal("zero-fee prepare returned prepared evidence")
-	}
-	if _, err := workflow.PrepareArbitration(testFacts(), rawKind8, 1<<62); !protocol.IsCode(err, protocol.CodeInsufficientBalance) {
-		t.Fatalf("fee exceeding pool balance error = %v, want insufficient_balance", err)
 	}
 }
 
@@ -298,14 +267,14 @@ func TestArbitrationWireLimitsRejectBeforeUnboundedDecode(t *testing.T) {
 		t.Fatal("oversized nested FileQuoteTermsCBOR was accepted")
 	}
 
-	invalidClaimID, err := arbitration.DeterministicEncForTest().Marshal([]any{bytes.Repeat([]byte{1}, 31), uint64(1), arbitration.BstrForTest(bytes.Repeat([]byte{2}, 70))})
+	invalidClaimID, err := arbitration.DeterministicEncForTest().Marshal([]any{bytes.Repeat([]byte{1}, 31), arbitration.BstrForTest(bytes.Repeat([]byte{2}, 70))})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := arbitration.UnmarshalReceipt(invalidClaimID); err == nil {
 		t.Fatal("31-byte Claim ID was accepted")
 	}
-	wideClaimID, err := arbitration.DeterministicEncForTest().Marshal([]any{bytes.Repeat([]byte{1}, 33), uint64(1), arbitration.BstrForTest(bytes.Repeat([]byte{2}, 70))})
+	wideClaimID, err := arbitration.DeterministicEncForTest().Marshal([]any{bytes.Repeat([]byte{1}, 33), arbitration.BstrForTest(bytes.Repeat([]byte{2}, 70))})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -315,16 +284,16 @@ func TestArbitrationWireLimitsRejectBeforeUnboundedDecode(t *testing.T) {
 }
 
 func TestReceiptWireLimitsAreDerivedFromChildLimits(t *testing.T) {
-	if want := 1 + 34 + 9 + 259; arbitration.MaxArbitrationReceiptBytes != want {
+	if want := 1 + 34 + 259; arbitration.MaxArbitrationReceiptBytes != want {
 		t.Fatalf("receipt wire limit drifted from the derived protocol value: %d", arbitration.MaxArbitrationReceiptBytes)
 	}
-	if arbitration.MaxArbitrationReceiptBytes != 303 {
+	if arbitration.MaxArbitrationReceiptBytes != 294 {
 		t.Fatalf("receipt wire limit drifted from the pinned protocol value: %d", arbitration.MaxArbitrationReceiptBytes)
 	}
 	if want := 1 + 1 + 1 + (3 + arbitration.MaxArbitrationReceiptBytes) + (3 + arbitration.MaxArbitrationSignatureBytes); arbitration.MaxArbitrationResponseBytes != want {
 		t.Fatalf("response wire limit drifted from the derived protocol value: %d", arbitration.MaxArbitrationResponseBytes)
 	}
-	if arbitration.MaxArbitrationResponseBytes != 568 {
+	if arbitration.MaxArbitrationResponseBytes != 559 {
 		t.Fatalf("response wire limit drifted from the pinned protocol value: %d", arbitration.MaxArbitrationResponseBytes)
 	}
 }
@@ -342,7 +311,7 @@ func TestReceiptRoundTripAndStrictDecoding(t *testing.T) {
 	if !bytes.Equal(decoded.ArbitrationReceiptCBOR, response.ArbitrationReceiptCBOR) || !bytes.Equal(decoded.ArbiterArbitrationReceiptSignature, response.ArbiterArbitrationReceiptSignature) {
 		t.Fatal("response fields changed during round trip")
 	}
-	receiptRaw, err := arbitration.MarshalReceipt(&arbitration.ArbitrationReceipt{ArbitrationClaimID: protocol.ArbitrationClaimID(bytes.Repeat([]byte{1}, 32)), ArbiterAmountSatoshis: 42, ArbiterPaymentTransactionSignature: bytes.Repeat([]byte{3}, 70)})
+	receiptRaw, err := arbitration.MarshalReceipt(&arbitration.ArbitrationReceipt{ArbitrationClaimID: protocol.ArbitrationClaimID(bytes.Repeat([]byte{1}, 32)), ArbiterPaymentTransactionSignature: bytes.Repeat([]byte{3}, 70)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -357,24 +326,22 @@ func TestReceiptRoundTripAndStrictDecoding(t *testing.T) {
 	if !bytes.Equal(receiptRaw, canonicalAgain) {
 		t.Fatal("receipt canonical re-encode drifted")
 	}
-	if len(receiptRaw) < 3 || receiptRaw[0] != 0x83 {
-		t.Fatalf("receipt must be a three-element array: %x", receiptRaw)
+	if len(receiptRaw) < 3 || receiptRaw[0] != 0x82 {
+		t.Fatalf("receipt must be a two-element array: %x", receiptRaw)
 	}
 
 	negativeCases := map[string][]byte{
 		"trailing byte":       append(append([]byte(nil), receiptRaw...), 0),
 		"tag wrapped":         append([]byte{0xc0}, receiptRaw...),
 		"indefinite array":    append(append([]byte{0x9f}, receiptRaw...), 0xff),
-		"two-element array":   mustEncodeReceiptParts(t, 2),
+		"one-element array":   mustEncodeReceiptParts(t, 1),
 		"four-element array":  mustEncodeReceiptParts(t, 4),
-		"zero amount":         mustEncodeReceipt(t, bytes.Repeat([]byte{1}, 32), uint64(0), bytes.Repeat([]byte{3}, 70)),
-		"empty tx signature":  mustEncodeReceipt(t, bytes.Repeat([]byte{1}, 32), uint64(5), nil),
-		"oversized tx sig":    mustEncodeReceipt(t, bytes.Repeat([]byte{1}, 32), uint64(5), bytes.Repeat([]byte{3}, arbitration.MaxArbitrationSignatureBytes+1)),
-		"short claim id":      mustEncodeReceipt(t, bytes.Repeat([]byte{1}, 31), uint64(5), bytes.Repeat([]byte{3}, 70)),
-		"long claim id":       mustEncodeReceipt(t, bytes.Repeat([]byte{1}, 33), uint64(5), bytes.Repeat([]byte{3}, 70)),
-		"text claim id":       mustEncodeReceipt(t, "not-bytes", uint64(5), bytes.Repeat([]byte{3}, 70)),
-		"negative amount":     mustEncodeReceipt(t, bytes.Repeat([]byte{1}, 32), int64(-1), bytes.Repeat([]byte{3}, 70)),
-		"non-shortest amount": mustMarshal(t, []any{arbitration.BstrForTest(bytes.Repeat([]byte{1}, 32)), cborTaggedUint(), arbitration.BstrForTest(bytes.Repeat([]byte{3}, 70))}),
+		"legacy amount field": mustEncodeReceiptParts(t, 3),
+		"empty tx signature":  mustEncodeReceipt(t, bytes.Repeat([]byte{1}, 32), nil),
+		"oversized tx sig":    mustEncodeReceipt(t, bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{3}, arbitration.MaxArbitrationSignatureBytes+1)),
+		"short claim id":      mustEncodeReceipt(t, bytes.Repeat([]byte{1}, 31), bytes.Repeat([]byte{3}, 70)),
+		"long claim id":       mustEncodeReceipt(t, bytes.Repeat([]byte{1}, 33), bytes.Repeat([]byte{3}, 70)),
+		"text claim id":       mustEncodeReceipt(t, "not-bytes", bytes.Repeat([]byte{3}, 70)),
 	}
 	for name, rawCase := range negativeCases {
 		if _, err := arbitration.UnmarshalReceipt(rawCase); err == nil {
@@ -405,14 +372,9 @@ func TestReceiptRoundTripAndStrictDecoding(t *testing.T) {
 	}
 }
 
-func cborTaggedUint() []byte {
-	// 非最短整数编码（0x19 00 05 表示 5）必须被 strict decoder 拒绝。
-	return []byte{0x19, 0x00, 0x05}
-}
-
-func mustEncodeReceipt(t *testing.T, claimID any, amount any, txSig any) []byte {
+func mustEncodeReceipt(t *testing.T, claimID any, txSig any) []byte {
 	t.Helper()
-	raw, err := arbitration.DeterministicEncForTest().Marshal([]any{claimID, amount, wrapBstr(txSig)})
+	raw, err := arbitration.DeterministicEncForTest().Marshal([]any{claimID, wrapBstr(txSig)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -456,7 +418,7 @@ func mustSignedResponse(t *testing.T) *arbitration.ArbitrationResponse {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prepared, err := workflow.PrepareArbitration(testFacts(), rawKind8, protocol.Satoshis(testArbitrationFeeSat))
+	prepared, err := workflow.PrepareArbitration(testFacts(), rawKind8)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -474,7 +436,7 @@ func TestPrepareRejectsPayloadMismatchBeforeSigning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mustArbiterWorkflow(t).PrepareArbitration(testFacts(), rawKind8, protocol.Satoshis(testArbitrationFeeSat)); !protocol.IsCode(err, protocol.CodeInvalidEvidence) {
+	if _, err := mustArbiterWorkflow(t).PrepareArbitration(testFacts(), rawKind8); !protocol.IsCode(err, protocol.CodeInvalidEvidence) {
 		t.Fatalf("payload hash mismatch was accepted: %v", err)
 	}
 }
@@ -666,8 +628,8 @@ func mustKey(t *testing.T, repeated string) *ec.PrivateKey {
 // cloneReceiptForTest 深拷贝回执：负向用例需要改写副本而不触碰原回执。
 func cloneReceiptForTest(receipt *arbitration.ArbitrationReceipt) *arbitration.ArbitrationReceipt {
 	return &arbitration.ArbitrationReceipt{
-		ArbitrationClaimID:                 receipt.ArbitrationClaimID,
-		ArbiterAmountSatoshis:              receipt.ArbiterAmountSatoshis,
+		ArbitrationClaimID: receipt.ArbitrationClaimID,
+
 		ArbiterPaymentTransactionSignature: append([]byte(nil), receipt.ArbiterPaymentTransactionSignature...),
 	}
 }

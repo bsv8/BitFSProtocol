@@ -1,18 +1,5 @@
 import { LockingScript, PublicKey, Transaction, UnlockingScript } from '@bsv/sdk'
-import {
-  Protocol as MultisigPoolProtocol,
-  Version as MultisigPoolVersion,
-  buildArbitratedPoolLock,
-  buildArbitratedPoolOpeningState,
-  buildArbitratedPoolOutputScripts,
-  buildArbitratedPoolState,
-  mergeArbitratedPoolBuyerSellerSignatures,
-  mergeArbitratedPoolSellerArbiterSignatures,
-  verifyArbitratedPoolArbiterSignature,
-  verifyArbitratedPoolBuyerSignature,
-  verifyArbitratedPoolSellerSignature,
-  type ArbitratedPoolRoles
-} from 'keymaster-multisig-pool'
+import { Protocol as MultisigPoolProtocol, Version as MultisigPoolVersion, MultiSig, buildArbitratedPoolLock, buildArbitratedPoolOutputScripts, type ArbitratedPoolRoles } from 'keymaster-multisig-pool'
 import { WireError } from './errors.js'
 import { type Signer, verifyDigestSignature } from './protocol.js'
 import { buildArbitrationCandidate, forkIDAllDigest, preflightTransactionRaw, SIGHASH_FORKID_ALL, transactionID, validateArbitrationClaimStructure } from './transaction.js'
@@ -31,7 +18,7 @@ export interface PoolStateInput {
   poolOutputSatoshis: number
   paymentSequence: number
   sellerAmountSatoshis: number
-  arbiterAmountSatoshis?: number
+
   minerFeeRateSatoshisPerKilobyte: number
   /** 可选 nLockTime；立即关闭传 4294967295。 */
   lockTime?: number
@@ -74,7 +61,7 @@ export interface PaymentState {
   /** 交易向卖方分配的累计金额（绝对聪数）。 */
   sellerAmountSatoshis: bigint
   /** 交易向仲裁方分配的绝对金额（聪）；普通付款恒为零。 */
-  arbiterAmountSatoshis: bigint
+
   /** 买方 detached 交易签名；非买方路径为空。 */
   buyerTransactionSignature: Uint8Array
   /** 卖方 detached 交易签名。 */
@@ -98,7 +85,7 @@ export interface UnsignedPaymentState {
   /** 卖方绝对累计金额（聪）。 */
   sellerAmountSatoshis: bigint
   /** 仲裁方绝对分配额（聪）。 */
-  arbiterAmountSatoshis: bigint
+
   /** 被花费费用池输出金额（聪）。 */
   poolOutputSatoshis: bigint
   /** 被花费费用池输出锁定脚本。 */
@@ -118,7 +105,7 @@ export interface ArbitrationCandidate {
   /** 仲裁后卖方的绝对累计金额（聪）。 */
   sellerAmountSatoshis: bigint
   /** 仲裁方的绝对仲裁费（正数，聪）。 */
-  arbiterAmountSatoshis: bigint
+
   /** 被花费费用池输出金额（聪）。 */
   poolOutputSatoshis: bigint
   /** 被花费费用池输出锁定脚本。 */
@@ -157,7 +144,7 @@ export class MultisigPoolEngine {
   /** 从资金交易 output[0] 构造未签名退款模板。 */
   async buildOpeningState (fundingTransactionRaw: Uint8Array, poolOutputSatoshis: number, expiryLockTime: number, minerFeeRateSatoshisPerKilobyte: number): Promise<Uint8Array> {
     const funding = parseCanonical(fundingTransactionRaw)
-    const transaction = await buildArbitratedPoolOpeningState(funding, poolOutputSatoshis, this.#roles, expiryLockTime, minerFeeRateSatoshisPerKilobyte)
+    const transaction = await this.#buildCanonicalOpeningState(funding.id('hex'), BigInt(poolOutputSatoshis), expiryLockTime, minerFeeRateSatoshisPerKilobyte)
     return fromHex(transaction.toHex())
   }
 
@@ -178,11 +165,11 @@ export class MultisigPoolEngine {
   /** 从上一完整状态确定性构造下一笔未签名付款/关闭/仲裁 candidate。 */
   async buildState (input: Readonly<PoolStateInput>): Promise<Uint8Array> {
     const previous = this.#withPoolSource(input.previousRaw, input.poolOutputSatoshis)
-    const transaction = await buildArbitratedPoolState({
-      protocol: MultisigPoolProtocol, version: MultisigPoolVersion, previousState: previous,
+    const transaction = this.#buildSpendState({
+      previousState: previous,
       sequence: input.paymentSequence, sellerAmount: input.sellerAmountSatoshis,
-      arbiterAmount: input.arbiterAmountSatoshis ?? 0, poolAmount: input.poolOutputSatoshis,
-      roles: this.#roles, feeRate: input.minerFeeRateSatoshisPerKilobyte,
+      poolAmount: input.poolOutputSatoshis,
+      feeRate: input.minerFeeRateSatoshisPerKilobyte,
       ...(input.lockTime == null ? {} : { lockTime: input.lockTime })
     })
     return fromHex(transaction.toHex())
@@ -215,21 +202,12 @@ export class MultisigPoolEngine {
   verifyRole (role: PoolRole, unsignedRaw: Uint8Array, poolOutputSatoshis: bigint, signature: Uint8Array): void {
     if (signature.byteLength < 2 || signature[signature.byteLength - 1] !== SIGHASH_FORKID_ALL) throw new WireError('invalid_signature', 0, `${role}_transaction_signature`, '交易签名必须使用固定 ForkID|All 标记')
     const state = parseCanonical(unsignedRaw)
-    const amount = amountNumber(poolOutputSatoshis, 'pool_output_satoshis')
-    setPoolSource(state, poolOutputSatoshis, this.#lockingScript)
+    this.#checkSpendShape(state)
+    if ((state.inputs[0]!.unlockingScript?.toBinary().length ?? 0) !== 0) throw poolInvalid('付款交易必须未签名')
     const digest = forkIDAllDigest(unsignedRaw, 0, poolOutputSatoshis, this.#lockingScript)
     try { verifyDigestSignature(this.#roleKey(role), digest, signature.subarray(0, signature.byteLength - 1)) } catch {
       throw new WireError('invalid_signature', 0, `${role}_transaction_signature`, '交易签名不是有效的 low-S DER 或与角色公钥不匹配')
     }
-    let valid = false
-    try {
-      if (role === 'buyer') valid = verifyArbitratedPoolBuyerSignature(state, amount, this.#roles, Array.from(signature))
-      else if (role === 'seller') valid = verifyArbitratedPoolSellerSignature(state, amount, this.#roles, Array.from(signature))
-      else valid = verifyArbitratedPoolArbiterSignature(state, amount, this.#roles, Array.from(signature))
-    } catch {
-      throw new WireError('invalid_signature', 0, `${role}_transaction_signature`, '交易签名无效')
-    }
-    if (!valid) throw new WireError('invalid_signature', 0, `${role}_transaction_signature`, '交易签名无效')
   }
 
   /** 验证并按 Buyer/Seller 顺序合并两个 detached 交易签名。 */
@@ -237,8 +215,7 @@ export class MultisigPoolEngine {
     const state = this.#withPoolSource(unsignedRaw, poolOutputSatoshis)
     this.verifyRole('buyer', unsignedRaw, BigInt(poolOutputSatoshis), buyerSignature)
     this.verifyRole('seller', unsignedRaw, BigInt(poolOutputSatoshis), sellerSignature)
-    if (!verifyArbitratedPoolBuyerSignature(state, poolOutputSatoshis, this.#roles, Array.from(buyerSignature)) || !verifyArbitratedPoolSellerSignature(state, poolOutputSatoshis, this.#roles, Array.from(sellerSignature))) throw new WireError('invalid_signature', 0, 'transaction_signature', '买方或卖方交易签名无效')
-    return fromHex(mergeArbitratedPoolBuyerSellerSignatures(state, poolOutputSatoshis, this.#roles, Array.from(buyerSignature), Array.from(sellerSignature)).toHex())
+    return this.#mergeSpend(state, buyerSignature, sellerSignature)
   }
 
   /** 验证并按 Seller/Arbiter 顺序合并仲裁付款签名。 */
@@ -246,8 +223,7 @@ export class MultisigPoolEngine {
     const state = this.#withPoolSource(unsignedRaw, poolOutputSatoshis)
     this.verifyRole('seller', unsignedRaw, BigInt(poolOutputSatoshis), sellerSignature)
     this.verifyRole('arbiter', unsignedRaw, BigInt(poolOutputSatoshis), arbiterSignature)
-    if (!verifyArbitratedPoolSellerSignature(state, poolOutputSatoshis, this.#roles, Array.from(sellerSignature)) || !verifyArbitratedPoolArbiterSignature(state, poolOutputSatoshis, this.#roles, Array.from(arbiterSignature))) throw new WireError('invalid_signature', 0, 'transaction_signature', '卖方或仲裁方交易签名无效')
-    return fromHex(mergeArbitratedPoolSellerArbiterSignatures(state, poolOutputSatoshis, this.#roles, Array.from(sellerSignature), Array.from(arbiterSignature)).toHex())
+    return this.#mergeSpend(state, sellerSignature, arbiterSignature)
   }
 
   /**
@@ -256,7 +232,7 @@ export class MultisigPoolEngine {
    */
   async deriveRefundTerms (refundTemplateRaw: Uint8Array, minerFeeRateSatoshisPerKilobyte: bigint): Promise<{ refundTemplateTxId: Uint8Array, fundingTxId: Uint8Array, poolOutputSatoshis: bigint, refund: Transaction }> {
     const refund = parseCanonical(refundTemplateRaw)
-    if (refund.inputs.length !== 1 || refund.outputs.length !== 3) throw poolInvalid('退款模板必须恰好一个输入三个输出')
+    if (refund.inputs.length !== 1 || refund.outputs.length !== 2) throw poolInvalid('退款模板必须恰好一个输入两个输出')
     const input = refund.inputs[0]!
     if (input.sourceOutputIndex !== 0) throw poolInvalid('退款模板必须花费资金输出索引 0')
     if ((input.unlockingScript?.toBinary().length ?? 0) !== 0) throw poolInvalid('退款模板 unlocking script 必须为空')
@@ -324,7 +300,7 @@ export class MultisigPoolEngine {
       paymentSequence: input.sequence ?? 0,
       buyerAmountSatoshis: outputAmount(state.outputs[0]!),
       sellerAmountSatoshis: outputAmount(state.outputs[1]!),
-      arbiterAmountSatoshis: outputAmount(state.outputs[2]!),
+
       buyerTransactionSignature: new Uint8Array(),
       sellerTransactionSignature: new Uint8Array(),
       arbiterTransactionSignature: new Uint8Array(),
@@ -361,14 +337,14 @@ export class MultisigPoolEngine {
   async parseUnsignedPaymentState (rawTx: Uint8Array, opening: OpeningProof): Promise<UnsignedPaymentState> {
     const { state, details } = await this.#parseAndCheckState(rawTx, opening)
     if ((state.inputs[0]!.unlockingScript?.toBinary().length ?? 0) !== 0) throw poolInvalid('未签名付款必须具有空 unlocking script')
-    const arbiterAmountSatoshis = outputAmount(state.outputs[2]!)
-    if (arbiterAmountSatoshis !== 0n) throw poolInvalid('普通池候选不能向仲裁方付款')
+
+
     return {
       rawTx: copy(rawTx),
       paymentSequence: state.inputs[0]!.sequence ?? 0,
       buyerAmountSatoshis: outputAmount(state.outputs[0]!),
       sellerAmountSatoshis: outputAmount(state.outputs[1]!),
-      arbiterAmountSatoshis,
+
       poolOutputSatoshis: details.poolOutputSatoshis,
       poolLockingScript: copy(details.poolLockingScript)
     }
@@ -410,11 +386,11 @@ export class MultisigPoolEngine {
     await this.#checkPaymentCapacity(details, previous, paymentSequence, sellerAmountAfterSatoshis)
     const previousTx = parseCanonical(previous.rawTx)
     setPoolSource(previousTx, details.poolOutputSatoshis, details.poolLockingScript)
-    const state = await buildArbitratedPoolState({
-      protocol: MultisigPoolProtocol, version: MultisigPoolVersion, previousState: previousTx,
+    const state = this.#buildSpendState({
+      previousState: previousTx,
       sequence: paymentSequence, sellerAmount: amountNumber(sellerAmountAfterSatoshis, 'seller_amount_after_satoshis'),
-      arbiterAmount: 0, poolAmount: amountNumber(details.poolOutputSatoshis, 'pool_output_satoshis'),
-      roles: this.#roles, feeRate: amountNumber(opening.minerFeeRateSatoshisPerKilobyte, 'miner_fee_rate_satoshis_per_kilobyte')
+      poolAmount: amountNumber(details.poolOutputSatoshis, 'pool_output_satoshis'),
+      feeRate: amountNumber(opening.minerFeeRateSatoshisPerKilobyte, 'miner_fee_rate_satoshis_per_kilobyte')
     })
     return fromHex(state.toHex())
   }
@@ -426,15 +402,15 @@ export class MultisigPoolEngine {
     await this.#verifyPrevious(base, opening)
     if (base.paymentSequence >= FINAL_POOL_SEQUENCE) throw poolInvalid('基准状态已经是最终状态')
     if (sellerAmountSatoshis > details.poolOutputSatoshis) throw poolInvalid('关闭卖方金额超过费用池容量')
-    if (sellerAmountSatoshis + base.buyerAmountSatoshis + base.arbiterAmountSatoshis > details.poolOutputSatoshis && sellerAmountSatoshis > details.poolOutputSatoshis - base.arbiterAmountSatoshis) throw poolInvalid('关闭卖方金额溢出费用池输出')
+
     const previousTx = parseCanonical(base.rawTx)
     setPoolSource(previousTx, details.poolOutputSatoshis, details.poolLockingScript)
-    const state = await buildArbitratedPoolState({
-      protocol: MultisigPoolProtocol, version: MultisigPoolVersion, previousState: previousTx,
+    const state = this.#buildSpendState({
+      previousState: previousTx,
       sequence: FINAL_POOL_SEQUENCE, lockTime: FINAL_POOL_SEQUENCE,
-      sellerAmount: amountNumber(sellerAmountSatoshis, 'seller_amount_after_satoshis'), arbiterAmount: 0,
+      sellerAmount: amountNumber(sellerAmountSatoshis, 'seller_amount_after_satoshis'),
       poolAmount: amountNumber(details.poolOutputSatoshis, 'pool_output_satoshis'),
-      roles: this.#roles, feeRate: amountNumber(opening.minerFeeRateSatoshisPerKilobyte, 'miner_fee_rate_satoshis_per_kilobyte')
+      feeRate: amountNumber(opening.minerFeeRateSatoshisPerKilobyte, 'miner_fee_rate_satoshis_per_kilobyte')
     })
     return fromHex(state.toHex())
   }
@@ -462,13 +438,13 @@ export class MultisigPoolEngine {
     await this.verifyOpening(opening)
     const details = await this.deriveOpeningDetails(opening)
     const state = parseCanonical(rawTx)
-    if (state.inputs.length !== 1 || state.outputs.length !== 3) throw poolInvalid('费用池状态必须恰好一个输入三个输出')
+    if (state.inputs.length !== 1 || state.outputs.length !== 2) throw poolInvalid('费用池状态必须恰好一个输入两个输出')
     const input = state.inputs[0]!
     if (!equal(serializedTxId(input), details.fundingTxId) || input.sourceOutputIndex !== 0) throw poolInvalid('费用池状态未花费开池 outpoint')
     setPoolSource(state, details.poolOutputSatoshis, details.poolLockingScript)
     const cleared = freshTransaction(state)
     cleared.inputs[0]!.unlockingScript = new UnlockingScript()
-    await this.#verifyCanonicalState(cleared, details, outputAmount(state.outputs[1]!), outputAmount(state.outputs[2]!), input.sequence ?? 0, state.lockTime, opening.minerFeeRateSatoshisPerKilobyte)
+    await this.#verifyCanonicalState(cleared, details, outputAmount(state.outputs[1]!), input.sequence ?? 0, state.lockTime, opening.minerFeeRateSatoshisPerKilobyte)
     return { state, details }
   }
 
@@ -478,17 +454,15 @@ export class MultisigPoolEngine {
     if (!equal(state.refundTemplateTxId, details.refundTemplateTxId) ||
       state.paymentSequence !== (parsed.inputs[0]!.sequence ?? 0) ||
       state.buyerAmountSatoshis !== outputAmount(parsed.outputs[0]!) ||
-      state.sellerAmountSatoshis !== outputAmount(parsed.outputs[1]!) ||
-      state.arbiterAmountSatoshis !== outputAmount(parsed.outputs[2]!)) throw poolInvalid('付款状态元数据与交易输出不一致')
-    if (arbitration && state.arbiterAmountSatoshis === 0n) throw poolInvalid('仲裁付款必须携带正仲裁金额')
-    if (!arbitration && state.arbiterAmountSatoshis !== 0n) throw poolInvalid('普通付款不能向仲裁方付款')
+      state.sellerAmountSatoshis !== outputAmount(parsed.outputs[1]!)) throw poolInvalid('付款状态元数据与交易输出不一致')
+
+
     if ((parsed.inputs[0]!.unlockingScript?.toBinary().length ?? 0) === 0) throw poolInvalid('完整付款必须包含两个签名')
     const signatures = extractSignatures(parsed.inputs[0]!.unlockingScript!)
     if (signatures.length !== 2) throw poolInvalid('完整付款必须恰好两个签名')
     const cleared = parseCanonical(fromHex(parsed.toHex()))
     cleared.inputs[0]!.unlockingScript = new UnlockingScript()
     setPoolSource(cleared, details.poolOutputSatoshis, details.poolLockingScript)
-    const amount = amountNumber(details.poolOutputSatoshis, 'pool_output_satoshis')
     const unsignedRaw = fromHex(cleared.toHex())
     if (arbitration) {
       this.verifyRole('seller', unsignedRaw, details.poolOutputSatoshis, signatures[0]!)
@@ -497,10 +471,8 @@ export class MultisigPoolEngine {
       this.verifyRole('buyer', unsignedRaw, details.poolOutputSatoshis, signatures[0]!)
       this.verifyRole('seller', unsignedRaw, details.poolOutputSatoshis, signatures[1]!)
     }
-    const merged = arbitration
-      ? mergeArbitratedPoolSellerArbiterSignatures(cleared, amount, this.#roles, Array.from(signatures[0]!), Array.from(signatures[1]!))
-      : mergeArbitratedPoolBuyerSellerSignatures(cleared, amount, this.#roles, Array.from(signatures[0]!), Array.from(signatures[1]!))
-    if (merged.toHex() !== parsed.toHex()) throw poolInvalid('付款签名与规范 MultisigPool v4 合并结果不一致')
+    const merged = this.#mergeSpend(cleared, signatures[0]!, signatures[1]!)
+    if (!equal(merged, state.rawTx)) throw poolInvalid('付款签名顺序或解锁脚本不规范')
   }
 
   async #checkPaymentCapacity (details: OpeningDetails, previous: PaymentState, sequence: number, sellerAmountAfterSatoshis: bigint): Promise<void> {
@@ -521,33 +493,69 @@ export class MultisigPoolEngine {
     previous.addInput({ sourceTXID, sourceOutputIndex: 0, sequence: 1, unlockingScript: new UnlockingScript() })
     previous.addOutput({ satoshis: amountNumber(poolOutputSatoshis, 'pool_output_satoshis'), lockingScript: scripts.buyer })
     previous.addOutput({ satoshis: 0, lockingScript: scripts.seller })
-    previous.addOutput({ satoshis: 0, lockingScript: scripts.arbiter })
+
     previous.lockTime = lockTime
     setPoolSource(previous, poolOutputSatoshis, this.#lockingScript)
-    return await buildArbitratedPoolState({
-      protocol: MultisigPoolProtocol, version: MultisigPoolVersion, previousState: previous,
-      sequence: 2, sellerAmount: 0, arbiterAmount: 0,
+    return this.#buildSpendState({
+      previousState: previous,
+      sequence: 2, sellerAmount: 0,
       poolAmount: amountNumber(poolOutputSatoshis, 'pool_output_satoshis'),
-      roles: this.#roles, feeRate, lockTime
+      feeRate, lockTime
     })
   }
 
-  async #verifyCanonicalState (state: Transaction, details: OpeningDetails, sellerAmount: bigint, arbiterAmount: bigint, sequence: number, lockTime: number, feeRateSatoshisPerKilobyte: bigint): Promise<void> {
-    if (state.outputs[2] == null || outputAmount(state.outputs[2]) !== arbiterAmount) throw poolInvalid('付款状态仲裁输出与其记录金额不一致')
+  async #verifyCanonicalState (state: Transaction, details: OpeningDetails, sellerAmount: bigint, sequence: number, lockTime: number, feeRateSatoshisPerKilobyte: bigint): Promise<void> {
+
     if (sequence === 0) throw poolInvalid('付款序号无效')
     if (sequence === FINAL_POOL_SEQUENCE && lockTime !== FINAL_POOL_SEQUENCE) throw new WireError('invalid_evidence', 0, 'lock_time', '最终关闭必须使用最终 nLockTime')
     const previous = parseCanonical(fromHex(state.toHex()))
     previous.inputs[0]!.unlockingScript = new UnlockingScript()
     previous.inputs[0]!.sequence = sequence - 1
     setPoolSource(previous, details.poolOutputSatoshis, details.poolLockingScript)
-    const expected = await buildArbitratedPoolState({
-      protocol: MultisigPoolProtocol, version: MultisigPoolVersion, previousState: previous,
+    const expected = this.#buildSpendState({
+      previousState: previous,
       sequence, lockTime, sellerAmount: amountNumber(sellerAmount, 'seller_amount_satoshis'),
-      arbiterAmount: amountNumber(arbiterAmount, 'arbiter_amount_satoshis'),
+
       poolAmount: amountNumber(details.poolOutputSatoshis, 'pool_output_satoshis'),
-      roles: this.#roles, feeRate: amountNumber(feeRateSatoshisPerKilobyte, 'miner_fee_rate_satoshis_per_kilobyte')
+      feeRate: amountNumber(feeRateSatoshisPerKilobyte, 'miner_fee_rate_satoshis_per_kilobyte')
     })
     if (expected.toHex() !== state.toHex()) throw poolInvalid('付款状态不是规范 MultisigPool v4 状态')
+  }
+
+  #checkSpendShape (state: Transaction): void {
+    if (state.inputs.length !== 1 || state.outputs.length !== 2) throw poolInvalid('费用池支出必须包含一个输入和两个输出')
+    const scripts = buildArbitratedPoolOutputScripts(this.#roles)
+    for (const [index, expected] of [scripts.buyer, scripts.seller].entries()) {
+      if (state.outputs[index]!.lockingScript.toHex() !== expected.toHex()) throw poolInvalid('费用池输出脚本与买卖方角色不符')
+    }
+  }
+
+  #buildSpendState (input: { previousState: Transaction, sequence: number, sellerAmount: number, poolAmount: number, feeRate: number, lockTime?: number }): Transaction {
+    const state = freshTransaction(input.previousState)
+    this.#checkSpendShape(state)
+    const txInput = state.inputs[0]!
+    if (input.sequence <= (txInput.sequence ?? 0)) throw poolInvalid('付款序号必须递增')
+    txInput.sequence = input.sequence
+    state.lockTime = input.lockTime ?? state.lockTime
+    const placeholder = MultiSig.createFakeSign(2)
+    txInput.unlockingScript = UnlockingScript.fromBinary(placeholder.toBinary())
+    const fee = (BigInt(state.toBinary().length) * BigInt(input.feeRate) + 999n) / 1000n
+    const buyer = BigInt(input.poolAmount) - BigInt(input.sellerAmount) - fee
+    if (buyer < 0n || input.sellerAmount < 0) throw new WireError('insufficient_balance', 0, 'seller_amount_satoshis', '费用池余额不足')
+    state.outputs[0]!.satoshis = Number(buyer)
+    state.outputs[1]!.satoshis = input.sellerAmount
+    txInput.unlockingScript = new UnlockingScript()
+    return freshTransaction(state)
+  }
+
+  #mergeSpend (state: Transaction, first: Uint8Array, second: Uint8Array): Uint8Array {
+    const unlocking = new UnlockingScript()
+    unlocking.writeOpCode(0)
+    unlocking.writeBin(Array.from(first))
+    unlocking.writeBin(Array.from(second))
+    const merged = freshTransaction(state)
+    merged.inputs[0]!.unlockingScript = unlocking
+    return fromHex(merged.toHex())
   }
 
   #withPoolSource (raw: Uint8Array, poolOutputSatoshis: number): Transaction {
@@ -664,7 +672,7 @@ export async function completeArbitratedTransaction (unsignedRaw: Uint8Array, po
   const keys = parseArbitratedPoolLockingScript(poolLockingScript)
   const engine = new MultisigPoolEngine(keys)
   const unsigned = parseCanonical(unsignedRaw)
-  if (unsigned.inputs.length !== 1 || unsigned.outputs.length !== 3) throw poolInvalid('仲裁付款必须恰好一个输入三个输出')
+  if (unsigned.inputs.length !== 1 || unsigned.outputs.length !== 2) throw poolInvalid('仲裁付款必须恰好一个输入两个输出')
   const input = unsigned.inputs[0]!
   if ((input.unlockingScript?.toBinary().length ?? 0) !== 0) throw poolInvalid('仲裁付款必须未签名')
   if (input.sourceOutputIndex !== 0) throw poolInvalid('仲裁付款必须花费资金输出索引 0')
@@ -672,7 +680,7 @@ export async function completeArbitratedTransaction (unsignedRaw: Uint8Array, po
   if (sourceTxId.every(byte => byte === 0)) throw poolInvalid('仲裁付款 funding txid 禁止全零')
   const roles: ArbitratedPoolRoles = { buyer: PublicKey.fromDER(Array.from(keys.buyerPublicKey)), seller: PublicKey.fromDER(Array.from(keys.sellerPublicKey)), arbiter: PublicKey.fromDER(Array.from(keys.arbiterPublicKey)) }
   const expectedScripts = buildArbitratedPoolOutputScripts(roles)
-  for (const [index, expected] of [expectedScripts.buyer, expectedScripts.seller, expectedScripts.arbiter].entries()) {
+  for (const [index, expected] of [expectedScripts.buyer, expectedScripts.seller].entries()) {
     const output = unsigned.outputs[index]
     if (output == null || !equal(Uint8Array.from(output.lockingScript.toBinary()), Uint8Array.from(expected.toBinary()))) throw poolInvalid(`仲裁付款 output[${index}] 与角色脚本不匹配`)
   }
@@ -684,20 +692,19 @@ export async function completeArbitratedTransaction (unsignedRaw: Uint8Array, po
 }
 
 /**
- * 从 Claim primitives 唯一重建付费仲裁 candidate：只有显式正仲裁费、绝对
- * 卖方金额与冻结退款模板参与构造，绝不接收调用方 candidate 字节。
+ * 从 Claim primitives 唯一重建免费仲裁交易：绝对卖方金额与退款模板参与构造，绝不接收调用方 candidate 字节。
  */
-export function buildArbitrationPaymentFromClaim (poolOutputSatoshis: bigint, poolOutputLockingScript: Uint8Array, refundTemplateRaw: Uint8Array, paymentSequence: number, sellerAmountAfterSatoshis: bigint, arbiterAmountSatoshis: bigint): ArbitrationCandidate {
+export function buildArbitrationPaymentFromClaim (poolOutputSatoshis: bigint, poolOutputLockingScript: Uint8Array, refundTemplateRaw: Uint8Array, paymentSequence: number, sellerAmountAfterSatoshis: bigint): ArbitrationCandidate {
   validateArbitrationClaimStructure({ poolOutputSatoshis, poolOutputLockingScript, refundTemplateRaw, paymentSequence: BigInt(paymentSequence), sellerAmountAfterSatoshis })
   const refund = parseCanonical(refundTemplateRaw)
   const refundOutputs = refund.outputs.reduce((sum, output) => sum + outputAmount(output), 0n)
   const refundFee = poolOutputSatoshis - refundOutputs
   const spendable = poolOutputSatoshis - refundFee
   const remainingAfterSeller = spendable - sellerAmountAfterSatoshis
-  if (arbiterAmountSatoshis === 0n) throw poolInvalid('仲裁付款必须携带正仲裁金额')
-  if (arbiterAmountSatoshis > remainingAfterSeller) throw new WireError('insufficient_balance', 0, 'seller_amount_after_satoshis', '仲裁金额超过可花费余额')
-  const buyerAmountSatoshis = remainingAfterSeller - arbiterAmountSatoshis
-  const unsignedRaw = buildArbitrationCandidate({ poolOutputSatoshis, refundTemplateRaw, paymentSequence: BigInt(paymentSequence), sellerAmountSatoshis: sellerAmountAfterSatoshis, arbiterAmountSatoshis })
+
+
+  const buyerAmountSatoshis = remainingAfterSeller
+  const unsignedRaw = buildArbitrationCandidate({ poolOutputSatoshis, refundTemplateRaw, paymentSequence: BigInt(paymentSequence), sellerAmountSatoshis: sellerAmountAfterSatoshis })
   const input = refund.inputs[0]!
   return {
     unsignedRaw,
@@ -705,7 +712,7 @@ export function buildArbitrationPaymentFromClaim (poolOutputSatoshis: bigint, po
     fundingTxId: serializedTxId(input),
     buyerAmountSatoshis,
     sellerAmountSatoshis: sellerAmountAfterSatoshis,
-    arbiterAmountSatoshis,
+
     poolOutputSatoshis,
     poolLockingScript: copy(poolOutputLockingScript)
   }

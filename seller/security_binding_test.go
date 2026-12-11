@@ -198,14 +198,14 @@ func TestSignPreparedArbitrationAcceptsMatureRefundEvidence(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			prepared, err := wf.PrepareArbitration(tc.signFacts, raw, testArbitrationFeeSatoshis)
+			prepared, err := wf.PrepareArbitration(tc.signFacts, raw)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if _, err = wf.SignPreparedArbitration(context.Background(), tc.signFacts, prepared); err != nil {
 				t.Fatal(err)
 			}
-			restored, err := arbiter.RestorePreparedArbitration(raw, testArbitrationFeeSatoshis)
+			restored, err := arbiter.RestorePreparedArbitration(raw)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -334,7 +334,7 @@ func TestSignPreparedArbitrationNeedsNoChainFacts(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			prepared, err := wf.PrepareArbitration(tc.prepareFacts, rawKind8, testArbitrationFeeSatoshis)
+			prepared, err := wf.PrepareArbitration(tc.prepareFacts, rawKind8)
 			if err != nil {
 				t.Fatal(err)
 			}

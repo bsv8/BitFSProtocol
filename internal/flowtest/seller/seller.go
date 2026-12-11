@@ -390,7 +390,7 @@ func (w *Workflow) CompleteArbitratedPayment(ctx context.Context, facts protocol
 	if err != nil {
 		return nil, err
 	}
-	claim, _, _, unsigned, claimID, _, keys, err := arbitration.ValidateRequestEvidence(decodedRequest, receipt.ArbiterAmountSatoshis)
+	claim, _, _, unsigned, claimID, _, keys, err := arbitration.ValidateRequestEvidence(decodedRequest)
 	if err != nil {
 		return nil, err
 	}

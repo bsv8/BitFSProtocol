@@ -241,12 +241,8 @@ func TestPureFunctionBoundaryRejectsBeforeSigning(t *testing.T) {
 		t.Fatalf("expired quote error = %v", err)
 	}
 
-	// 仲裁 Prepare：零费用 → invalid_evidence，且不触碰任何 Signer。
 	kind8 := fixtureHex(t, view.Arbitration.Kind8Hex)
-	if _, err := arbiter.PrepareArbitration(kind8, 0); !protocol.IsCode(err, protocol.CodeInvalidEvidence) {
-		t.Fatalf("zero arbitration fee error = %v", err)
-	}
-	prepared, err := arbiter.PrepareArbitration(kind8, protocol.Satoshis(500))
+	prepared, err := arbiter.PrepareArbitration(kind8)
 	if err != nil {
 		t.Fatal(err)
 	}

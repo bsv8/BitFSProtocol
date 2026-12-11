@@ -138,7 +138,7 @@ func TestDocumentedPurchaseAndRetrievalSmokeCompileAndRun(t *testing.T) {
 
 	// 008 片段：托管 + 取回的公开入口组合。
 	kind8, kind9, round2 := f.buildCustodyChain(t, p)
-	prepared, err := f.Arbiter.PrepareArbitration(testFacts(testBaseTime), kind8, testArbitrationFeeSatoshis)
+	prepared, err := f.Arbiter.PrepareArbitration(testFacts(testBaseTime), kind8)
 	if err != nil {
 		t.Fatal(err)
 	}

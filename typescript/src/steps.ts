@@ -398,7 +398,7 @@ async function completeSellerCloseForOpening (facts: Readonly<PureFunctionFacts>
   if (!equal(bound.publicKey(), opening.sellerPublicKey)) throw new WireError('unauthorized', 0, 'seller_public_key', 'Signer 与开池卖方不一致')
   const unsigned = await parseUnsignedPayment(unsignedRaw, opening)
   if (unsigned.paymentSequence !== FINAL_POOL_SEQUENCE) throw new WireError('invalid_evidence', 0, 'unsigned_close', '立即关闭必须使用最终 sequence')
-  if (unsigned.sellerAmountSatoshis + unsigned.buyerAmountSatoshis + unsigned.arbiterAmountSatoshis > details.poolOutputSatoshis) throw new WireError('insufficient_balance', 0, 'outputs_satoshis', '立即关闭输出超过费用池容量')
+  if (unsigned.sellerAmountSatoshis + unsigned.buyerAmountSatoshis > details.poolOutputSatoshis) throw new WireError('insufficient_balance', 0, 'outputs_satoshis', '立即关闭输出超过费用池容量')
   const engine = new MultisigPoolEngine({ buyerPublicKey: opening.buyerPublicKey, sellerPublicKey: opening.sellerPublicKey, arbiterPublicKey: opening.arbiterPublicKey })
   engine.verifyRole('buyer', unsignedRaw, details.poolOutputSatoshis, buyerSignature)
   if (checkpoint.payment.paymentSequence === FINAL_POOL_SEQUENCE) {
@@ -453,7 +453,7 @@ export async function prepareSellerArbitration (facts: Readonly<PureFunctionFact
 }
 
 /**
- * 卖方仲裁收款：从 exact Kind 8/9 完整验证托管收款路径，独立重建付费
+ * 卖方仲裁收款：从 exact Kind 8/9 完整验证托管收款路径，独立重建双输出
  * candidate、验证回执消息签名与仲裁交易签名，然后补签卖方签名并合并。
  */
 export async function completeSellerArbitratedPayment (facts: Readonly<PureFunctionFacts>, input: CompleteArbitratedPaymentInput, signer: Signer): Promise<Uint8Array> {
@@ -475,7 +475,7 @@ export async function completeSellerArbitratedPayment (facts: Readonly<PureFunct
   const localClaimID = sha256(request.arbitrationClaimCBOR)
   if (!equal(receipt.arbitrationClaimID, localClaimID)) throw new WireError('state_conflict', 9, 'arbitration_claim_id', '回执 Claim ID 与独立重算值不一致')
   try { verifyWireDocument(keys.arbiterPublicKey, 9, response.arbitrationReceiptCBOR, response.arbiterArbitrationReceiptSignature) } catch (error) { throw rethrow(error, 'invalid_signature', 9, 'arbiter_arbitration_receipt_signature') }
-  const unsigned = buildArbitrationPaymentFromClaim(claim.poolOutputSatoshis, claim.poolOutputLockingScript, claim.refundTemplateRaw, authorization.paymentSequence, authorization.sellerAmountAfterSatoshis, receipt.arbiterAmountSatoshis)
+  const unsigned = buildArbitrationPaymentFromClaim(claim.poolOutputSatoshis, claim.poolOutputLockingScript, claim.refundTemplateRaw, authorization.paymentSequence, authorization.sellerAmountAfterSatoshis)
   const engine = new MultisigPoolEngine(keys)
   try { engine.verifyRole('arbiter', unsigned.unsignedRaw, unsigned.poolOutputSatoshis, receipt.arbiterPaymentTransactionSignature) } catch (error) { throw rethrow(error, 'invalid_signature', 9, 'arbiter_payment_transaction_signature') }
   const sellerSignature = await engine.signRole(bound, 'seller', unsigned.unsignedRaw, unsigned.poolOutputSatoshis)
@@ -555,7 +555,7 @@ export async function completeBuyerOpening (opening: BuyerOpeningEvidence, rawKi
   const initialRaw = await buildRefundSubmission(proof)
   const initial = await parsePaymentState(initialRaw, proof)
   await verifyAcceptedPayment(initial, proof)
-  if (initial.paymentSequence !== 2 || initial.sellerAmountSatoshis !== 0n || initial.arbiterAmountSatoshis !== 0n) throw new WireError('invalid_evidence', 3, 'payment_state', '退款交易不是初始池状态')
+  if (initial.paymentSequence !== 2 || initial.sellerAmountSatoshis !== 0n) throw new WireError('invalid_evidence', 3, 'payment_state', '退款交易不是初始池状态')
   return {
     opening: { rawKind2: copyBytes(opening.rawKind2), rawKind3: copyBytes(rawKind3), fundingTransactionRaw: copyBytes(opening.fundingTransactionRaw) },
     pool: { opening: proof }
@@ -830,13 +830,13 @@ export function newRetrievalNonce (raw: Uint8Array): Uint8Array {
 
 /**
  * 仲裁方准备：离线校验证据、角色与正仲裁费，不判断链状态或是否过期；返回可持久化
- * 的普通证据包（exact Kind 8、独立重建 candidate、Claim ID 与冻结费用）。
+ * 的普通证据包（exact Kind 8、独立重建 candidate及 Claim ID）。
  */
-export function prepareArbiterArbitration (rawKind8: Uint8Array, feeSatoshis: bigint): PreparedArbitrationEvidence {
-  if (feeSatoshis <= 0n) throw new WireError('invalid_evidence', 8, 'fee_satoshis', '成功仲裁需要正仲裁费')
+export function prepareArbiterArbitration (rawKind8: Uint8Array): PreparedArbitrationEvidence {
+
   const request = decodeKind8Request(rawKind8)
-  const validated = validateRequestEvidence(request, feeSatoshis)
-  return { rawKind8: copyBytes(rawKind8), candidateRaw: copyBytes(validated.unsigned.unsignedRaw), arbitrationClaimID: validated.claimID, feeSatoshis }
+  const validated = validateRequestEvidence(request)
+  return { rawKind8: copyBytes(rawKind8), candidateRaw: copyBytes(validated.unsigned.unsignedRaw), arbitrationClaimID: validated.claimID }
 }
 
 /**
@@ -847,13 +847,13 @@ export function prepareArbiterArbitration (rawKind8: Uint8Array, feeSatoshis: bi
 export async function signArbiterPreparedArbitration (prepared: PreparedArbitrationEvidence, signer: Signer): Promise<SignedArbitrationEvidence> {
   const bound = bindSigner(signer, 'arbiter_signer')
   const request = decodeKind8Request(prepared.rawKind8)
-  const validated = validateRequestEvidence(request, prepared.feeSatoshis)
+  const validated = validateRequestEvidence(request)
   if (!equal(validated.claimID, prepared.arbitrationClaimID)) throw new WireError('state_conflict', 9, 'claim_id', 'Prepare 证据 Claim ID 与重验结果不一致')
   if (!equal(validated.unsigned.unsignedRaw, prepared.candidateRaw)) throw new WireError('state_conflict', 9, 'unsigned_candidate', 'Prepare candidate 与独立重建交易不一致')
   if (!equal(bound.publicKey(), validated.keys.arbiterPublicKey)) throw new WireError('unauthorized', 9, 'arbiter_public_key', 'Claim 仲裁方与 Signer 不一致')
   const engine = new MultisigPoolEngine(validated.keys)
   const arbiterTransactionSignature = await engine.signRole(bound, 'arbiter', validated.unsigned.unsignedRaw, validated.unsigned.poolOutputSatoshis)
-  const receiptCBOR = marshalReceipt(validated.claimID, prepared.feeSatoshis, arbiterTransactionSignature)
+  const receiptCBOR = marshalReceipt(validated.claimID, arbiterTransactionSignature)
   const outbound = await createArbitrationResponse(bound, receiptCBOR)
   return {
     prepared: clonePrepared(prepared),
@@ -897,7 +897,7 @@ export async function buildArbiterUnavailableRetrieval (requestID: Uint8Array, r
 /** 从签名证据包重建 candidate 并合并 Seller/Arbiter 双签名，返回完整交易原文。 */
 export async function completeArbiterArbitratedPayment (signed: Readonly<SignedArbitrationEvidence>, sellerSignature: Uint8Array): Promise<Uint8Array> {
   const request = decodeKind8Request(signed.prepared.rawKind8)
-  const validated = validateRequestEvidence(request, signed.prepared.feeSatoshis)
+  const validated = validateRequestEvidence(request)
   if (!equal(validated.claimID, signed.prepared.arbitrationClaimID)) throw new WireError('state_conflict', 9, 'claim_id', '签名证据 Claim ID 与重验结果不一致')
   if (!equal(validated.unsigned.unsignedRaw, signed.prepared.candidateRaw)) throw new WireError('state_conflict', 9, 'unsigned_candidate', '签名证据 candidate 与独立重建交易不一致')
   const response = decodeKind9Response(signed.outbound.bytes())
@@ -913,7 +913,7 @@ export async function verifyArbiterCustody (rawKind8: Uint8Array, rawKind9: Uint
   const request = decodeKind8Request(rawKind8)
   const response = decodeKind9Response(rawKind9)
   const receipt = unmarshalReceipt(response.arbitrationReceiptCBOR)
-  const validated = validateRequestEvidence(request, receipt.arbiterAmountSatoshis)
+  const validated = validateRequestEvidence(request)
   if (!equal(receipt.arbitrationClaimID, validated.claimID)) throw new WireError('invalid_evidence', 9, 'arbitration_claim_id', '回执 Claim ID 与托管 Claim 不一致')
   verifyWireDocument(validated.keys.arbiterPublicKey, 9, response.arbitrationReceiptCBOR, response.arbiterArbitrationReceiptSignature)
   const engine = new MultisigPoolEngine(validated.keys)
@@ -1065,7 +1065,7 @@ interface ValidatedRequestEvidence {
 
 interface ArbitrationReceipt {
   arbitrationClaimID: Uint8Array
-  arbiterAmountSatoshis: bigint
+
   arbiterPaymentTransactionSignature: Uint8Array
 }
 
@@ -1097,7 +1097,7 @@ async function buildClaimFromAuthorization (opening: OpeningProof, request: Sign
   return { claim, claimCBOR, claimID: sha256(claimCBOR), authorization }
 }
 
-function validateRequestEvidence (request: { arbitrationClaimCBOR: Uint8Array, sellerArbitrationClaimSignature: Uint8Array, contentPayloadsCBOR: Uint8Array }, feeSatoshis: bigint): ValidatedRequestEvidence {
+function validateRequestEvidence (request: { arbitrationClaimCBOR: Uint8Array, sellerArbitrationClaimSignature: Uint8Array, contentPayloadsCBOR: Uint8Array }): ValidatedRequestEvidence {
   const claim = unmarshalClaim(request.arbitrationClaimCBOR)
   const authorization = decodePaymentAuthorization(claim.paymentAuthorizationCBOR)
   const keys = parseArbitratedPoolLockingScript(claim.poolOutputLockingScript)
@@ -1106,7 +1106,7 @@ function validateRequestEvidence (request: { arbitrationClaimCBOR: Uint8Array, s
   const hashes = decodeValidatedHashes(authorization.contentHashes)
   if (payloads.length !== hashes.length) throw new WireError('invalid_evidence', 8, 'content_payloads_cbor', 'payload 数量与授权哈希数量不一致')
   for (let index = 0; index < payloads.length; index++) if (!equal(sha256(payloads[index]!), hashes[index]!)) throw new WireError('invalid_evidence', 8, `payload[${index}]`, `payload #${index + 1} 与授权哈希不一致`)
-  const unsigned = buildArbitrationPaymentFromClaim(claim.poolOutputSatoshis, claim.poolOutputLockingScript, claim.refundTemplateRaw, authorization.paymentSequence, authorization.sellerAmountAfterSatoshis, feeSatoshis)
+  const unsigned = buildArbitrationPaymentFromClaim(claim.poolOutputSatoshis, claim.poolOutputLockingScript, claim.refundTemplateRaw, authorization.paymentSequence, authorization.sellerAmountAfterSatoshis)
   if (!equal(unsigned.refundTemplateTxId, authorization.refundTemplateTxID)) throw new WireError('invalid_evidence', 8, 'refund_template_txid', '退款模板交易 ID 与买方条款不一致')
   return { claim, authorization, payloads, unsigned, claimID: sha256(request.arbitrationClaimCBOR), paymentAuthorizationID: sha256(claim.paymentAuthorizationCBOR), keys }
 }
@@ -1148,26 +1148,26 @@ function validateClaim (claim: ArbitrationClaim): void {
   try { verifyWireDocument(keys.buyerPublicKey, 5, claim.paymentAuthorizationCBOR, claim.buyerPaymentAuthorizationSignature) } catch (error) { throw rethrow(error, 'invalid_signature', 8, 'buyer_payment_authorization_signature') }
 }
 
-function marshalReceipt (claimID: Uint8Array, feeSatoshis: bigint, signature: Uint8Array): Uint8Array {
-  validateReceipt({ arbitrationClaimID: claimID, arbiterAmountSatoshis: feeSatoshis, arbiterPaymentTransactionSignature: signature })
-  return encodeCanonical([copyBytes(claimID), feeSatoshis, copyBytes(signature)])
+function marshalReceipt (claimID: Uint8Array, signature: Uint8Array): Uint8Array {
+  validateReceipt({ arbitrationClaimID: claimID, arbiterPaymentTransactionSignature: signature })
+  return encodeCanonical([copyBytes(claimID), copyBytes(signature)])
 }
 
 function unmarshalReceipt (raw: Uint8Array): ArbitrationReceipt {
-  const values = fieldArray(raw, 3, 9, 'arbitration_receipt_cbor')
+  const values = fieldArray(raw, 2, 9, 'arbitration_receipt_cbor')
   const receipt: ArbitrationReceipt = {
     arbitrationClaimID: fieldBytes(values[0], 9, 'arbitration_claim_id'),
-    arbiterAmountSatoshis: fieldUint(values[1], 9, 'arbiter_amount_satoshis'),
-    arbiterPaymentTransactionSignature: fieldBytes(values[2], 9, 'arbiter_payment_transaction_signature')
+
+    arbiterPaymentTransactionSignature: fieldBytes(values[1], 9, 'arbiter_payment_transaction_signature')
   }
   validateReceipt(receipt)
-  if (!equal(encodeCanonical([receipt.arbitrationClaimID, receipt.arbiterAmountSatoshis, receipt.arbiterPaymentTransactionSignature]), raw)) throw new WireError('non_canonical', 9, 'arbitration_receipt_cbor', '回执不是确定性编码')
+  if (!equal(encodeCanonical([receipt.arbitrationClaimID, receipt.arbiterPaymentTransactionSignature]), raw)) throw new WireError('non_canonical', 9, 'arbitration_receipt_cbor', '回执不是确定性编码')
   return receipt
 }
 
 function validateReceipt (receipt: ArbitrationReceipt): void {
   if (receipt.arbitrationClaimID.byteLength !== 32) throw new WireError('malformed_wire', 9, 'arbitration_claim_id', 'Claim ID 必须是 32 bytes')
-  if (receipt.arbiterAmountSatoshis <= 0n) throw new WireError('invalid_evidence', 9, 'arbiter_amount_satoshis', '仲裁费必须为正数')
+
   if (receipt.arbiterPaymentTransactionSignature.byteLength === 0 || receipt.arbiterPaymentTransactionSignature.byteLength > 256) throw new WireError('malformed_wire', 9, 'arbiter_payment_transaction_signature', '仲裁交易签名长度无效')
 }
 
@@ -1446,7 +1446,7 @@ function validateRequestID (requestID: Uint8Array): void {
 }
 
 function clonePrepared (evidence: PreparedArbitrationEvidence): PreparedArbitrationEvidence {
-  return { rawKind8: copyBytes(evidence.rawKind8), candidateRaw: copyBytes(evidence.candidateRaw), arbitrationClaimID: copyBytes(evidence.arbitrationClaimID), feeSatoshis: evidence.feeSatoshis }
+  return { rawKind8: copyBytes(evidence.rawKind8), candidateRaw: copyBytes(evidence.candidateRaw), arbitrationClaimID: copyBytes(evidence.arbitrationClaimID) }
 }
 
 function rethrow (error: unknown, code: 'invalid_signature', kind: number, field: string): WireError {
@@ -1463,6 +1463,6 @@ export function arbitrationContentPayloadBytes(rawKind8: Uint8Array): number {
 }
 
 /** 离线校验仲裁证据并按预期费用构造唯一候选，供卖方检查回执金额。 */
-export function inspectArbitrationCandidate(rawKind8: Uint8Array, feeSatoshis: bigint): PreparedArbitrationEvidence {
-  return prepareArbiterArbitration(rawKind8, feeSatoshis)
+export function inspectArbitrationCandidate(rawKind8: Uint8Array): PreparedArbitrationEvidence {
+  return prepareArbiterArbitration(rawKind8)
 }

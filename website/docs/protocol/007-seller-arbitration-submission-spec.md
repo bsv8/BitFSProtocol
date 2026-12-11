@@ -5,14 +5,10 @@ title: 007 · Seller arbitration submission specification
 
 # 007 · Seller arbitration submission specification
 
-007 became a destructive hard switch when the unified wire model landed. The old five-element Kind 9 result
-response is invalid. Kind 9 is now a four-element receipt response that pays
-the Arbiter a positive, explicitly decided fee, and the receipt binds the
-Claim ID, that fee, and the arbitration transaction signature together under
-one ordinary message signature. The Arbiter receives Seller-signed source
-context, Buyer-signed terms, and the exact payload bundle; it independently
-rebuilds the paid payment transaction and signs only after the application has
-persisted the custody evidence.
+The seller submits signed source context, buyer authorization and the exact
+payload bundle. The arbiter validates and stores the evidence, then signs
+the independently reconstructed two-output settlement and its Kind 9 receipt.
+Arbitration is free.
 
 ## Wire documents
 
@@ -31,15 +27,12 @@ kind-9-arbitration-response = [
   1, 9, arbitration_receipt_cbor, arbiter_arbitration_receipt_signature
 ]
 
-arbitration_receipt = [arbitration_claim_id, arbiter_amount_satoshis,
-                       arbiter_payment_transaction_signature]
+arbitration_receipt = [arbitration_claim_id, arbiter_payment_transaction_signature]
 ```
 
 `Claim` and `Receipt` contain no version or kind. All child documents are
 deterministic CBOR embedded as `bstr`; decoders reject non-canonical bytes,
-wrong array lengths, tags, indefinite lengths, and trailing bytes. Legacy
-five-element Kind 9 bytes fail deterministically; there is no dual-shape
-decoder.
+wrong array lengths, tags, indefinite lengths, and trailing bytes. The receipt contains exactly two fields.
 
 The Seller message signature is:
 
@@ -57,11 +50,9 @@ arbiter_arbitration_receipt_signature =
 
 The Claim ID is `arbitration_claim_id = SHA-256(exact_claim_cbor)`, fixed at
 32 bytes. It indirectly binds the exact Claim CBOR, the exact Buyer-signed
-payment authorization, and the ordered content hashes. A successful receipt
-requires `arbiter_amount_satoshis > 0`; zero never means free, declined, or
-undecided. The transaction signature is the independent `ForkID|All`
-signature and cannot replace the Receipt message signature; neither signature
-can be substituted into the other's verification path.
+payment authorization, and the ordered content hashes. The transaction signature uses independent `ForkID|All` verification.
+The receipt and transaction signatures are verified separately.
+
 
 ## Claim and custody validation
 
@@ -91,38 +82,28 @@ ForkID signature unusable and is the Seller's reconciliation risk.
 
 ## Independent candidate construction
 
-`pool.BuildArbitrationPaymentFromClaim` accepts only the source amount, source
-locking script, refund template raw bytes, target sequence, absolute Seller
-amount, and the explicit positive arbitration fee. It validates the refund
-shape and role output scripts (the refund template itself still requires zero
-Seller/Arbiter initial amounts), derives the retained refund fee, and
-constructs exactly three funded outputs:
+`pool.BuildArbitrationPaymentFromClaim` accepts the source amount and script,
+the refund template, the target sequence and the authorized seller amount.
+It verifies the template and both role scripts, then preserves the template
+miner fee when it builds the settlement:
 
 ```text
-Input:  refund outpoint, target sequence, empty unlocking script
-        source amount/script in memory for sighash only
-Outputs: Buyer   = spendable - SellerAmountAfterSatoshis - ArbiterAmountSatoshis
-         Seller  = SellerAmountAfterSatoshis
-         Arbiter = ArbiterAmountSatoshis (> 0)
-         where spendable = pool - refund_fee
+Input:   refund outpoint, target sequence, empty unlocking script
+Outputs: Buyer = pool amount - refund miner fee - authorized seller amount
+         Seller = authorized seller amount
 LockTime: refund template locktime
 ```
 
-Buyer + Seller + Arbiter + refund fee always equals the pool output exactly,
-with overflow-free compare-then-subtract arithmetic. A Seller amount already
-above `spendable`, or a fee above the remaining balance, fails with the
-`CodeInsufficientBalance` error category; a zero fee is rejected as invalid evidence.
-Exhausting the Buyer remainder to exactly zero is a legal boundary as long as
-all three outputs exist.
+An authorized seller amount above spendable capacity fails with
+`CodeInsufficientBalance`. The buyer output may reach zero.
 
 The Seller and Arbiter call this same core and require byte equality. The
 Arbiter flow is two phase:
 
 ```text
-application computes arbiter_amount_sat from its own fee policy
-arbiter.PrepareArbitration(facts, rawKind8, arbiterAmountSatoshis)
-  -> application atomically persists exact Kind 8, Claim ID, fee, and payload bundle
-  -> arbiter.SignPreparedArbitration(ctx, facts, prepared, signer)
+arbiter.PrepareArbitration(rawKind8)
+  -> application atomically persists exact Kind 8, Claim ID and payload bundle
+  -> arbiter.SignPreparedArbitration(ctx, prepared, signer)
   -> persist/send exact Kind 9
 ```
 
@@ -130,21 +111,19 @@ The SDK has no database, object store, HTTP client, broadcaster, UTXO lookup,
 or fee policy. Applications must retain exact request/response bytes for
 idempotency plus custody retention and Buyer recovery. Replay is gated on
 exact bytes, not the Claim ID alone: only an identical Claim ID with
-identical exact Kind 8 bytes replays the saved response bytes without
-re-pricing or re-signing; a same-ID/different-exact-Claim input is a
+identical exact Kind 8 bytes replays the saved response bytes without re-signing; a same-ID/different-exact-Claim input is a
 hash-collision alarm; a same-Claim/different-outer-signature-or-payload input
-is first fully re-validated with the frozen fee (invalid variants are rejected
+is first fully re-validated (invalid variants are rejected
 as evidence errors, fully valid variants are duplicate-evidence conflicts);
 a different Claim ID gets its own record.
 
 After receiving Kind 9, the Seller recomputes the Claim ID from its own Claim
 bytes, recovers the Arbiter public key from the role-ordered pool script,
 verifies the Receipt message signature through `VerifyWireDocument(1, 9, exact_receipt_cbor)`,
-rebuilds the candidate with the receipt's arbiter amount, and verifies the
+rebuilds the candidate from the claim, and verifies the
 Arbiter transaction signature against it. Only then does it create its own
 transaction signature and call `MergeArbitratedPoolSellerArbiterSignatures`.
-The completed state carries `ArbiterAmountSatoshis` equal to the receipt amount and
-a Seller amount equal to the Buyer-authorized absolute amount.
+The completed state pays the seller the buyer-authorized absolute amount.
 
 ## Retrieval boundary
 

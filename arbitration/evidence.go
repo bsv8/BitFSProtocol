@@ -13,10 +13,10 @@ import (
 // validateRequestEvidence performs the complete pre-signature evidence chain:
 // strict Kind 8 decoding, Claim and authorization validation, role recovery,
 // Buyer and Seller signature checks, per-payload hash verification, and
-// independent candidate reconstruction with the explicit arbitration fee. The
+// independent candidate reconstruction from the refund template. The
 // zero-fee rejection lives in the success builder, so no caller ever passes a
 // placeholder amount. 它是纯证据函数：无时钟、无高度、无签名副作用。
-func ValidateRequestEvidence(request *ArbitrationRequest, arbiterAmountSatoshis uint64) (*ArbitrationClaim, *content.PaymentAuthorization, [][]byte, *pool.UnsignedPayment, protocol.ArbitrationClaimID, protocol.PaymentAuthorizationID, pool.MultisigPoolPublicKeys, error) {
+func ValidateRequestEvidence(request *ArbitrationRequest) (*ArbitrationClaim, *content.PaymentAuthorization, [][]byte, *pool.UnsignedPayment, protocol.ArbitrationClaimID, protocol.PaymentAuthorizationID, pool.MultisigPoolPublicKeys, error) {
 	const op = "arbitration.validateRequestEvidence"
 	if err := ValidateRequest(request); err != nil {
 		return nil, nil, nil, nil, protocol.ArbitrationClaimID{}, protocol.PaymentAuthorizationID{}, pool.MultisigPoolPublicKeys{}, err
@@ -56,7 +56,7 @@ func ValidateRequestEvidence(request *ArbitrationRequest, arbiterAmountSatoshis 
 			return nil, nil, nil, nil, protocol.ArbitrationClaimID{}, protocol.PaymentAuthorizationID{}, pool.MultisigPoolPublicKeys{}, protocol.Errorf(op, protocol.CodeInvalidEvidence, 8, fmt.Sprintf("payload[%d]", index), "payload #%d does not match authorized hash", index+1)
 		}
 	}
-	unsigned, err := pool.BuildArbitrationPaymentFromClaim(claim.PoolOutputSatoshis, claim.PoolOutputLockingScript, claim.RefundTemplateRaw, authorization.PaymentSequence, authorization.SellerAmountAfterSatoshis, arbiterAmountSatoshis)
+	unsigned, err := pool.BuildArbitrationPaymentFromClaim(claim.PoolOutputSatoshis, claim.PoolOutputLockingScript, claim.RefundTemplateRaw, authorization.PaymentSequence, authorization.SellerAmountAfterSatoshis)
 	if err != nil {
 		return nil, nil, nil, nil, protocol.ArbitrationClaimID{}, protocol.PaymentAuthorizationID{}, pool.MultisigPoolPublicKeys{}, err
 	}
@@ -156,7 +156,7 @@ func VerifyCustodiedContent(arbitrationRequest *ArbitrationRequest, arbitrationR
 	if err != nil {
 		return nil, err
 	}
-	claim, _, payloads, unsigned, claimID, _, keys, err := ValidateRequestEvidence(localRequest, receipt.ArbiterAmountSatoshis)
+	claim, _, payloads, unsigned, claimID, _, keys, err := ValidateRequestEvidence(localRequest)
 	if err != nil {
 		return nil, err
 	}

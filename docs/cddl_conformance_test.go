@@ -28,7 +28,7 @@ import (
 //	           bitfs-wire-message union AND their own kind rule;
 //	negatives: wrong version, unknown kind, branch/attachment mismatches,
 //	           unknown discriminators, wrong ID/nonce/signature widths, empty
-//	           hash batches, zero arbiter amounts, and out-of-range sequences
+//	           hash batches, legacy receipt amount fields, and out-of-range sequences
 //	           must all be rejected by the grammar alone.
 func TestSpecV1CddlParsesAndConforms(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("..", "spec", "v1", "wire-messages.cddl"))
@@ -258,7 +258,7 @@ func newCddlFixtures(t *testing.T) *cddlFixtures {
 
 	// ---- Kind 9 · ArbitrationResponse。----
 	receipt := cddlEnc(t, []interface{}{
-		cddlB(bytes.Repeat([]byte{3}, 32)), uint64(500), signature,
+		cddlB(bytes.Repeat([]byte{3}, 32)), signature,
 	})
 	add("kind-9-arbitration-response", "kind-9-arbitration-response",
 		cddlEnc(t, []interface{}{uint64(1), uint64(9), cddlB(receipt), signature}))
@@ -334,7 +334,7 @@ func newCddlFixtures(t *testing.T) *cddlFixtures {
 			authDoc := cddlEnc(t, []interface{}{cddlB(quoteID[:]), cddlB(txid), uint64(3), uint64(1100), cddlB(emptyHashes), int64(1999999000)})
 			return cddlEnc(t, []interface{}{uint64(1), uint64(5), cddlB(authDoc), signature})
 		}()),
-		cdlMessage("zero arbiter amount in receipt", "", func() []byte {
+		cdlMessage("legacy amount field in receipt", "", func() []byte {
 			zeroReceipt := cddlEnc(t, []interface{}{cddlB(bytes.Repeat([]byte{3}, 32)), uint64(0), signature})
 			return cddlEnc(t, []interface{}{uint64(1), uint64(9), cddlB(zeroReceipt), signature})
 		}()),

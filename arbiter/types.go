@@ -29,10 +29,10 @@ type preparedArbitration struct {
 	payloads               [][]byte
 	arbitrationClaimID     protocol.ArbitrationClaimID
 	paymentAuthorizationID protocol.PaymentAuthorizationID
-	arbiterAmountSatoshis  protocol.Satoshis
-	arbiterPublicKey       []byte
-	evidenceCommitment     []byte
-	deadlineUnixSeconds    int64
+
+	arbiterPublicKey    []byte
+	evidenceCommitment  []byte
+	deadlineUnixSeconds int64
 }
 
 // Request 返回深拷贝的 exact Kind 8 托管请求（含 Claim、卖方签名与 payload
@@ -84,14 +84,6 @@ func (prepared *preparedArbitration) PaymentAuthorizationID() protocol.PaymentAu
 		return protocol.PaymentAuthorizationID{}
 	}
 	return prepared.paymentAuthorizationID
-}
-
-// FeeSatoshis 返回冻结的绝对仲裁费（output[2] 金额）；成功路径恒为正数。
-func (prepared *preparedArbitration) FeeSatoshis() protocol.Satoshis {
-	if prepared == nil {
-		return 0
-	}
-	return prepared.arbiterAmountSatoshis
 }
 
 // ContentPayloadsCBOR 返回 exact content_payloads_cbor attachment 字节副本。
@@ -151,16 +143,13 @@ func cloneByteSlices(values [][]byte) [][]byte {
 }
 
 // preparedEvidenceCommitment 是私有防篡改绑定：把 exact canonical Kind 8 字节、
-// Claim ID、冻结仲裁费与重建 candidate raw 绑定在一起，任何对持久化托管状态
+// Claim ID 与重建的交易原文 绑定在一起，任何对持久化托管状态
 // 的篡改都会在 Sign 阶段被发现。它不是第二套 wire 真值，绝不序列化进报文。
-func preparedEvidenceCommitment(exactRequestRaw, claimID []byte, arbiterAmountSatoshis uint64, unsigned *pool.UnsignedPayment) []byte {
+func preparedEvidenceCommitment(exactRequestRaw, claimID []byte, unsigned *pool.UnsignedPayment) []byte {
 	hash := sha256.New()
 	_, _ = hash.Write([]byte("bitfs.v1.arbitration.prepared-arbitration\x00"))
 	writeCommitmentPart(hash, exactRequestRaw)
 	writeCommitmentPart(hash, claimID)
-	var number [8]byte
-	binary.BigEndian.PutUint64(number[:], arbiterAmountSatoshis)
-	_, _ = hash.Write(number[:])
 	writeCommitmentPart(hash, unsigned.RawTx)
 	return hash.Sum(nil)
 }
@@ -177,7 +166,7 @@ func equalUnsigned(left, right *pool.UnsignedPayment) bool {
 	if left == nil || right == nil {
 		return left == right
 	}
-	return left.RefundTemplateTxID == right.RefundTemplateTxID && bytes.Equal(left.RawTx, right.RawTx) && left.PaymentSequence == right.PaymentSequence && left.BuyerAmountSatoshis == right.BuyerAmountSatoshis && left.SellerAmountSatoshis == right.SellerAmountSatoshis && left.ArbiterAmountSatoshis == right.ArbiterAmountSatoshis && left.PoolOutputSatoshis == right.PoolOutputSatoshis && bytes.Equal(left.PoolLockingScript, right.PoolLockingScript)
+	return left.RefundTemplateTxID == right.RefundTemplateTxID && bytes.Equal(left.RawTx, right.RawTx) && left.PaymentSequence == right.PaymentSequence && left.BuyerAmountSatoshis == right.BuyerAmountSatoshis && left.SellerAmountSatoshis == right.SellerAmountSatoshis && left.PoolOutputSatoshis == right.PoolOutputSatoshis && bytes.Equal(left.PoolLockingScript, right.PoolLockingScript)
 }
 
 func cloneUnsigned(unsigned *pool.UnsignedPayment) *pool.UnsignedPayment {

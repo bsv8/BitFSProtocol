@@ -28,11 +28,11 @@ import (
 )
 
 const (
-	testBlockHeight            protocol.BlockHeight = 900000
-	testArbitrationFeeSatoshis protocol.Satoshis    = 500
-	testMinerFeeRateSatPerKB   uint64               = 1
-	testPoolOutputSatoshis     uint64               = 100000
-	testSeedPriceSatoshis      uint64               = 100
+	testBlockHeight protocol.BlockHeight = 900000
+
+	testMinerFeeRateSatPerKB uint64 = 1
+	testPoolOutputSatoshis   uint64 = 100000
+	testSeedPriceSatoshis    uint64 = 100
 )
 
 // testBaseTime 是全部测试共用的固定时间事实来源；时间敏感断言通过相对它
@@ -117,7 +117,7 @@ func samePaymentState(left, right *pool.PaymentState) bool {
 	return left.RefundTemplateTxID == right.RefundTemplateTxID &&
 		left.PaymentSequence == right.PaymentSequence &&
 		left.SellerAmountSatoshis == right.SellerAmountSatoshis &&
-		left.ArbiterAmountSatoshis == right.ArbiterAmountSatoshis &&
+
 		bytes.Equal(left.RawTx, right.RawTx)
 }
 
@@ -414,7 +414,7 @@ func (f *protocolFixture) buildCustodyChain(t *testing.T, p *openedPool) ([]byte
 	if err != nil {
 		t.Fatal(err)
 	}
-	prepared, err := f.Arbiter.PrepareArbitration(testFacts(testBaseTime), rawKind8.Bytes(), testArbitrationFeeSatoshis)
+	prepared, err := f.Arbiter.PrepareArbitration(testFacts(testBaseTime), rawKind8.Bytes())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -433,8 +433,8 @@ func TestFullLifecycle001Through008WithRoleAPIs(t *testing.T) {
 
 	// 初始池状态：sequence=2、卖方与仲裁金额为零。
 	initial := p.buyerPool.Payment()
-	if initial.PaymentSequence != 2 || initial.SellerAmountSatoshis != 0 || initial.ArbiterAmountSatoshis != 0 {
-		t.Fatalf("initial state = seq %d seller %d arbiter %d", initial.PaymentSequence, initial.SellerAmountSatoshis, initial.ArbiterAmountSatoshis)
+	if initial.PaymentSequence != 2 || initial.SellerAmountSatoshis != 0 {
+		t.Fatalf("initial state = seq %d seller %d", initial.PaymentSequence, initial.SellerAmountSatoshis)
 	}
 
 	// ---- 003→004→005 第一轮 seed 购买，双方推进到同一确认状态。----
@@ -493,12 +493,12 @@ func TestFullLifecycle001Through008WithRoleAPIs(t *testing.T) {
 
 	// ---- 007 arbitration：第二批交付后走托管收款全链。----
 	kind8, kind9, round2 := f.buildCustodyChain(t, p)
-	prepared, err := f.Arbiter.PrepareArbitration(testFacts(testBaseTime), kind8, testArbitrationFeeSatoshis)
+	prepared, err := f.Arbiter.PrepareArbitration(testFacts(testBaseTime), kind8)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if prepared.FeeSatoshis() != testArbitrationFeeSatoshis || prepared.ArbitrationClaimID().IsZero() {
-		t.Fatalf("prepared arbitration audit fields incomplete: fee=%d claimID zero=%t", prepared.FeeSatoshis(), prepared.ArbitrationClaimID().IsZero())
+	if prepared.ArbitrationClaimID().IsZero() {
+		t.Fatal("prepared Claim ID is empty")
 	}
 	response9, err := f.Arbiter.SignPreparedArbitration(f.ctx, testFacts(testBaseTime), prepared)
 	if err != nil {
@@ -524,9 +524,8 @@ func TestFullLifecycle001Through008WithRoleAPIs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	state := arbitratedTx.State()
-	if state.ArbiterAmountSatoshis != uint64(testArbitrationFeeSatoshis) {
-		t.Fatalf("arbitrated arbiter amount = %d, want %d", state.ArbiterAmountSatoshis, testArbitrationFeeSatoshis)
+	if arbitratedTx.State().SellerAmountSatoshis == 0 {
+		t.Fatal("arbitration did not pay the authorized seller")
 	}
 
 	// ---- 008 retrieval：买方独立构造 Kind 10，仲裁方验证托管并回答。----

@@ -23,12 +23,10 @@ kind8Artifact, err := sellerWorkflow.PrepareArbitration(ctx, facts,
     })
 rawKind8 := kind8Artifact.Bytes() // 应用先持久化 exact Kind 8 再发送
 
-// 应用计费策略：对 exact len(ContentPayloadsCBOR) 用整数公式计价。
-fee := protocol.Satoshis(demoFeePolicy(len(deliveryDTO.ContentPayloadsCBOR)))
 
 // 仲裁方第一阶段：完整验证但绝不签名。需要 Facts.Now（deadline 判断）
 // 与 Facts.BlockHeight（退款模板门禁）。
-prepared, err := arbiterWorkflow.PrepareArbitration(ctx, facts, rawKind8, fee)
+prepared, err := arbiter.PrepareArbitration(rawKind8)
 
 // 应用在此原子持久化托管证据：exact request 字节、Claim ID、冻结费用与
 // payload bundle；只追加、不覆盖。
@@ -60,7 +58,6 @@ ArbitrationClaimID  = SHA-256(exact ClaimCBOR)
 
 仲裁请求不携带开池证明、资金交易、费率、previous state、candidate raw 或 Seller transaction signature；响应也不携带任何 raw transaction。仲裁方验证 Buyer 对精确 terms 的签名、严格角色脚本、RefundTx ID 绑定、payload 数量/顺序/hash 与 canonical CBOR，再从 Claim 独立构造按明确费用付费的 unsigned payment：`output[0]` 为 Buyer 余额、`output[1]` 为 Buyer 授权的 Seller 绝对金额、`output[2]` 为正的仲裁费。
 
-计费属于应用策略：demo 用 `baseFeeSat + ceil(payloadCBORBytes / 1024) * satPerKiB` 的整数阶梯公式对 exact `len(ContentPayloadsCBOR)` 计费，再把金额传给 `arbiter.PrepareArbitration`。SDK 不读取环境变量、不访问报价服务、也不按 payload 长度自行选择费率。
 
 应用必须在 `PrepareArbitration` 与 `SignPreparedArbitration` 之间原子持久化托管记录（收到的原始 Kind 8 字节——它同时是 payload bundle 的唯一真值、Claim ID、冻结费用）；签名后只更新同一记录的响应字段，绝不整体覆盖——请求字节、Claim ID 与费用必须保持原样，供审计、恢复与幂等重发使用。签名后还要保存 exact canonical Kind 9 bytes。重放以 exact 字节为门槛，不能只看 Claim ID：只有 Claim ID 与 exact Kind 8 字节完全相同才直接重发保存的字节，不重新计价、不重新签名；同 ID 不同 exact Claim 属于 hash collision 报警；exact Claim 相同但外层签名或 payload 不同时，先用已冻结费用完整验证（无效变体按证据错误拒绝，完全有效变体才是重复证据冲突）；不同 Claim ID 建立独立记录。仲裁方先签交易签名并自验，再编码回执，最后做普通消息签名并自验；卖方收到响应后独立重算 Claim ID、验证回执签名与交易签名、本地重建同一笔交易并合并。
 

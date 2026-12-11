@@ -153,7 +153,6 @@ kind-8-arbitration-request = [
 
 arbitration-receipt = [
   arbitration-claim-id,
-  arbiter-amount-satoshis: uint .gt 0,
   arbiter-payment-transaction-signature: signature, ; ForkID|All sighash 签名
 ]
 

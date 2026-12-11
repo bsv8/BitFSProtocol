@@ -88,7 +88,7 @@ func exportCurrentGoldenVectors(t *testing.T) map[string]string {
 	}
 	add("claim_id", claimID[:])
 	facts := mustGoldenFacts()
-	prepared, err := arbiterWf.PrepareArbitration(facts, rawRequest8, protocol.Satoshis(500))
+	prepared, err := arbiterWf.PrepareArbitration(facts, rawRequest8)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +107,7 @@ func exportCurrentGoldenVectors(t *testing.T) map[string]string {
 	add("arbitration_response", rawResponse9)
 	add("receipt_cbor", resp9.ArbitrationReceiptCBOR)
 	// 独立重建 candidate：与 Prepare 内部同一 builder，保证新旧对照同源。
-	_, _, _, unsigned, _, _, _, err := arbitration.ValidateRequestEvidence(req8, 500)
+	_, _, _, unsigned, _, _, _, err := arbitration.ValidateRequestEvidence(req8)
 	if err != nil {
 		t.Fatal(err)
 	}

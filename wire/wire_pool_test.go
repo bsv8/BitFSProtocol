@@ -150,7 +150,7 @@ func TestArbitrationMessagesTypedRoundTrip(t *testing.T) {
 	if len(rawRequest) == 0 || rawRequest[0] != 0x85 || rawRequest[1] != 0x01 || rawRequest[2] != 0x08 {
 		t.Fatalf("007 request must be [1,8,...] five-element array: %x", rawRequest)
 	}
-	prepared, err := arbiterWorkflow.PrepareArbitration(wireGoldenFacts(), rawRequest, 500)
+	prepared, err := arbiterWorkflow.PrepareArbitration(wireGoldenFacts(), rawRequest)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +174,7 @@ func TestArbitrationMessagesTypedRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if receipt.ArbiterAmountSatoshis != 500 || len(receipt.ArbitrationClaimID) != sha256.Size || len(receipt.ArbiterPaymentTransactionSignature) == 0 {
+	if len(receipt.ArbitrationClaimID) != sha256.Size || len(receipt.ArbiterPaymentTransactionSignature) == 0 {
 		t.Fatalf("decoded receipt is incomplete or mispriced: %+v", receipt)
 	}
 	// Kind never carries instance identity: decoding a payload under a

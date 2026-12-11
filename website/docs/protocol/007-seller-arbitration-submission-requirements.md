@@ -5,11 +5,9 @@ title: 007 · Seller arbitration submission requirements
 
 # 007 · Seller arbitration submission requirements
 
-007 is the custody-and-settlement exception for a Buyer-signed 003 whose
-normal 004/005 path cannot complete. The Seller submits the exact content
-payloads and signs a Claim. The Arbiter verifies and holds those bytes,
-decides a positive arbitration fee, builds the paid payment independently, and
-signs only after the application confirms persistence.
+When delivery has been made and the buyer payment is unavailable, the seller
+may ask the configured arbiter to validate and retain the delivered content
+and co-sign the settlement. Arbitration is free.
 
 ## Required evidence
 
@@ -25,8 +23,7 @@ The outer request separately carries the Seller message signature
 `content_payloads_cbor`.
 It MUST NOT contain OpeningProof, FundingTx, fee rate, previous state,
 candidate raw bytes, `RefundTemplateTxID` as a duplicate field, or a Seller
-transaction signature. It MUST NOT carry an arbitration fee: the fee is only
-decided after the Arbiter has received and verified the payloads.
+transaction signature.
 
 The Claim locking script fixes the role order `[Buyer, Seller, Arbiter]`.
 The SDK validates the Buyer signature, RefundTx ID against the terms, output
@@ -40,38 +37,25 @@ as an unspendable-source reconciliation failure.
 The Arbiter MUST validate evidence and the arbitration amount offline. It does
 not connect to the BSV network, query UTXOs, confirmations or block height, or
 broadcast transactions. A passed delivery deadline or mature refund lock does
-not invalidate otherwise correct custody evidence. Signing does not guarantee
-that the fee can be collected on-chain.
+not invalidate otherwise correct custody evidence.
 
-The application MUST compute the positive `arbiter_amount_sat` with its own
-fee policy over exactly `len(ContentPayloadsCBOR)` (integer formulas only),
-then persist the exact inbound request, payload bundle, derived Claim ID, and
-frozen fee before requesting any signature:
+The arbiter independently reconstructs the settlement from the refund template
+and buyer authorization. The seller receives the authorized amount and the
+buyer receives the remainder after the template miner fee. Insufficient pool
+capacity returns `CodeInsufficientBalance`.
 
 ```text
-raw Kind 8 received -> strict decode -> evidence verification
-  -> application prices the fee
-  -> arbiter.PrepareArbitration(rawKind8, arbiterAmountSatoshis)
-  -> atomic custody persistence (append-only: request, payload, Claim ID,
-     fee stay immutable once written)
+raw Kind 8 -> arbiter.PrepareArbitration(rawKind8)
+  -> persist exact request, Claim ID and custody payload
   -> arbiter.SignPreparedArbitration(ctx, prepared, signer)
   -> persist/send exact Kind 9
 ```
 
-A zero fee fails as invalid evidence before anything is persisted or signed.
-An amount that cannot fit after the Buyer-authorized Seller amount fails with
-the `CodeInsufficientBalance` error category; there is no free or partially-paid fallback.
+Prepare returns the exact Kind 8, reconstructed candidate and Claim ID.
+Signing revalidates all three and only then calls the signer. The resulting
+Kind 9 is stored with the original evidence.
 
-`arbiter.PrepareArbitration` has no transaction-signing side effect. It returns
-plain `PreparedArbitrationEvidence` data: the exact Kind 8 bytes, the
-independently rebuilt unsigned candidate, the Claim ID, and the frozen fee.
-The application persists that plain evidence and passes it back to
-`arbiter.SignPreparedArbitration`, which revalidates every field from the
-exact Kind 8 bytes before any signer is reached. Custody records are
-append-only: after signing, the exact canonical Kind 9 bytes are attached to
-the same record without overwriting the request, payload, Claim ID, or fee.
-
-The Receipt binds the Claim ID, the absolute arbiter amount, and the exact
+The Receipt binds the Claim ID and the exact
 `ForkID|All` transaction signature under the ordinary message signature
 `SignWireDocument(1, 9, exact_receipt_cbor)`. The Receipt message signature and the
 transaction signature are separate credentials; neither can substitute for the
@@ -81,11 +65,11 @@ Replay is keyed by the Claim ID but gated on exact bytes. After
 strict-decoding an inbound Kind 8 and deriving its Claim ID:
 
 1. Identical Claim ID and identical exact Kind 8 bytes replay the persisted
-   response verbatim without re-pricing or re-signing;
+   response verbatim without re-signing;
 2. the same Claim ID with different exact Claim bytes is a hash-collision
    alarm that stops automation without overwriting records;
 3. the same exact Claim but a different outer Seller signature or payload
-   bundle must first be fully re-validated with the frozen fee via
+   bundle must first be fully re-validated via
    arbiter.PrepareArbitration — validation failure rejects the input as invalid evidence
    and never raises a collision alarm, while a fully valid variant is recorded
    as a duplicate-evidence conflict that stops automation;
@@ -93,8 +77,7 @@ strict-decoding an inbound Kind 8 and deriving its Claim ID:
 
 ## Seller completion
 
-The Seller MUST rebuild the same paid candidate from the Claim primitives plus
-the receipt's arbiter amount after receiving Kind 9. It recomputes the Claim
+The Seller MUST rebuild the same two-output candidate from the Claim after receiving Kind 9. It recomputes the Claim
 ID from its own Claim bytes, verifies the Claim, Buyer terms signature,
 Receipt message signature (with the Arbiter key recovered from the role-ordered
 pool script), and Arbiter transaction signature before creating its own
@@ -103,5 +86,5 @@ transaction signature. It then merges only through
 retention, and idempotency are application responsibilities. Buyer retrieval
 wire and signatures are fixed by the SDK through step 008 (Kind 10/11); the
 application still owns persistence, nonce deduplication, TLS transport, and
-retention. Any tampering with the Claim ID, fee, transaction signature,
+retention. Any tampering with the Claim ID, transaction signature,
 or receipt signature rejects the whole response.

@@ -309,15 +309,15 @@ func TestArbiterRestorePreparedArbitration(t *testing.T) {
 	f := newSellerFixture(t)
 	chain := f.buildCustodyWithDeadline(t, content.UnixSeconds(testBaseTime.Add(30*time.Minute).Unix()))
 
-	prepared, err := f.Arbiter.PrepareArbitration(testFacts(testBaseTime), chain.rawKind8, testArbitrationFeeSatoshis)
+	prepared, err := f.Arbiter.PrepareArbitration(testFacts(testBaseTime), chain.rawKind8)
 	if err != nil {
 		t.Fatal(err)
 	}
-	restored, err := arbiter.RestorePreparedArbitration(chain.rawKind8, testArbitrationFeeSatoshis)
+	restored, err := arbiter.RestorePreparedArbitration(chain.rawKind8)
 	if err != nil {
 		t.Fatalf("restore prepared arbitration: %v", err)
 	}
-	if restored.ArbitrationClaimID() != prepared.ArbitrationClaimID() || restored.FeeSatoshis() != prepared.FeeSatoshis() {
+	if restored.ArbitrationClaimID() != prepared.ArbitrationClaimID() {
 		t.Fatal("restored arbitration identity drifted")
 	}
 	signedFromRestore, err := f.Arbiter.SignPreparedArbitration(context.Background(), testFacts(testBaseTime), restored)
@@ -332,19 +332,6 @@ func TestArbiterRestorePreparedArbitration(t *testing.T) {
 		t.Fatal("restore-based signing drifted from prepare-based signing")
 	}
 
-	// 费用完全由恢复值决定：错 fee 的恢复值自洽且可签，但产出不同回执字节——
-	// 这证明应用持久化费用必须与 Kind 8 绑定保存，SDK 按恢复值精确执行。
-	wrongFeeRestored, err := arbiter.RestorePreparedArbitration(chain.rawKind8, testArbitrationFeeSatoshis+1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	wrongFeeSigned, err := f.Arbiter.SignPreparedArbitration(context.Background(), testFacts(testBaseTime), wrongFeeRestored)
-	if err != nil {
-		t.Fatalf("wrong-fee restored signing failed unexpectedly: %v", err)
-	}
-	if bytes.Equal(wrongFeeSigned.Bytes(), signedFromPrepare.Bytes()) {
-		t.Fatal("restored fee drift did not change the signed receipt")
-	}
 }
 
 // buyerPrepareCommandFor 构造买方开池 Command（测试辅助）。

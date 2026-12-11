@@ -1,8 +1,6 @@
 package pool
 
-// This file is the single MultisigPool v4 boundary.  It owns no transaction
-// algorithm: scripts, state construction, fees, sighash, role verification
-// and signature ordering are delegated to github.com/bsv8/MultisigPool/v4.
+// 费用池使用三方多签锁和买卖双方的双输出支出交易。
 
 import (
 	"bytes"
@@ -53,10 +51,8 @@ type MultisigPoolPublicKeys struct {
 	ArbiterPublicKey []byte
 }
 
-// MultisigPoolEngine is the adapter boundary to MultisigPool v4. It preserves
-// Buyer/Seller/Arbiter role ordering while delegating scripts, fees, sighash,
-// state construction, and signature ordering to that dependency. The engine
-// holds no business state and performs no storage, network, or node I/O.
+// MultisigPoolEngine 固定买方、卖方和仲裁方的角色顺序，构造并验证双输出支出。
+// 引擎不保存业务状态。
 type MultisigPoolEngine struct {
 	buyer, seller, arbiter *ec.PublicKey
 }
@@ -179,7 +175,7 @@ func (adapter *BuyerPoolAdapter) BuildRefundPresignRequest(ctx context.Context, 
 	if !bytes.Equal(output.LockingScript.Bytes(), lock.Bytes()) {
 		return nil, invalid("funding output does not use the configured pool lock")
 	}
-	state, err := mp.BuildArbitratedPoolOpeningState(funding.TxID().CloneBytes(), PoolOutputIndex, output.Satoshis, engine.roles(), input.ExpiryLockTime, mp.FeeSatPerKB(input.MinerFeeRateSatoshisPerKilobyte))
+	state, err := engine.buildOpeningState(funding.TxID().CloneBytes(), PoolOutputIndex, output.Satoshis, input.ExpiryLockTime, mp.FeeSatPerKB(input.MinerFeeRateSatoshisPerKilobyte))
 	if err != nil {
 		return nil, err
 	}
@@ -193,7 +189,7 @@ func (adapter *BuyerPoolAdapter) BuildRefundPresignRequest(ctx context.Context, 
 	if err := engine.verifyTransactionSignature(state, "buyer", sig); err != nil {
 		return nil, err
 	}
-	if ok, err := mp.VerifyArbitratedPoolBuyerSignature(state, output.Satoshis, engine.roles(), sig); err != nil || !ok {
+	if ok, err := engine.verifySpendSignature(state, output.Satoshis, "buyer", sig); err != nil || !ok {
 		if err != nil {
 			return nil, err
 		}
@@ -221,7 +217,7 @@ func (engine *MultisigPoolEngine) deriveRefundPresignTerms(request *RefundPresig
 	if err != nil {
 		return nil, err
 	}
-	if len(state.Inputs) != 1 || state.Inputs[0] == nil || state.Inputs[0].SourceTXID == nil || len(state.Outputs) != 3 || state.Outputs[0] == nil {
+	if len(state.Inputs) != 1 || state.Inputs[0] == nil || state.Inputs[0].SourceTXID == nil || len(state.Outputs) != 2 || state.Outputs[0] == nil {
 		return nil, invalid("opening state shape is invalid")
 	}
 	if state.Inputs[0].SourceTxOutIndex != PoolOutputIndex {
@@ -231,7 +227,7 @@ func (engine *MultisigPoolEngine) deriveRefundPresignTerms(request *RefundPresig
 		return nil, err
 	}
 	fundingTxID := state.Inputs[0].SourceTXID.CloneBytes()
-	feeTemplate, err := mp.BuildArbitratedPoolOpeningState(fundingTxID, PoolOutputIndex, math.MaxUint64, engine.roles(), state.LockTime, mp.FeeSatPerKB(request.MinerFeeRateSatoshisPerKilobyte))
+	feeTemplate, err := engine.buildOpeningState(fundingTxID, PoolOutputIndex, math.MaxUint64, state.LockTime, mp.FeeSatPerKB(request.MinerFeeRateSatoshisPerKilobyte))
 	if err != nil {
 		return nil, err
 	}
@@ -262,7 +258,7 @@ func (engine *MultisigPoolEngine) VerifySellerRefundSignature(request *RefundPre
 	if err := engine.verifyTransactionSignature(terms.state, "seller", signature); err != nil {
 		return err
 	}
-	ok, err := mp.VerifyArbitratedPoolSellerSignature(terms.state, terms.poolOutputSatoshis, engine.roles(), signature)
+	ok, err := engine.verifySpendSignature(terms.state, terms.poolOutputSatoshis, "seller", signature)
 	if err != nil || !ok {
 		if err != nil {
 			return err
@@ -290,7 +286,7 @@ func (engine *MultisigPoolEngine) validateRefundPresignRequestAndBuyer(request *
 	if err := engine.verifyTransactionSignature(terms.state, "buyer", request.BuyerRefundTransactionSignature); err != nil {
 		return nil, err
 	}
-	ok, err := mp.VerifyArbitratedPoolBuyerSignature(terms.state, terms.poolOutputSatoshis, engine.roles(), request.BuyerRefundTransactionSignature)
+	ok, err := engine.verifySpendSignature(terms.state, terms.poolOutputSatoshis, "buyer", request.BuyerRefundTransactionSignature)
 	if err != nil || !ok {
 		return nil, invalid("buyer refund signature is invalid")
 	}
@@ -436,7 +432,7 @@ func (engine *MultisigPoolEngine) VerifyOpening(proof *OpeningProof) error {
 	if err := engine.verifyTransactionSignature(refund, "buyer", proof.BuyerRefundTransactionSignature); err != nil {
 		return err
 	}
-	ok, err := mp.VerifyArbitratedPoolBuyerSignature(refund, details.PoolOutputSatoshis, engine.roles(), proof.BuyerRefundTransactionSignature)
+	ok, err := engine.verifySpendSignature(refund, details.PoolOutputSatoshis, "buyer", proof.BuyerRefundTransactionSignature)
 	if err != nil || !ok {
 		if err != nil {
 			return err
@@ -446,7 +442,7 @@ func (engine *MultisigPoolEngine) VerifyOpening(proof *OpeningProof) error {
 	if err := engine.verifyTransactionSignature(refund, "seller", proof.SellerRefundTransactionSignature); err != nil {
 		return err
 	}
-	ok, err = mp.VerifyArbitratedPoolSellerSignature(refund, details.PoolOutputSatoshis, engine.roles(), proof.SellerRefundTransactionSignature)
+	ok, err = engine.verifySpendSignature(refund, details.PoolOutputSatoshis, "seller", proof.SellerRefundTransactionSignature)
 	if err != nil || !ok {
 		if err != nil {
 			return err
@@ -509,7 +505,7 @@ func (engine *MultisigPoolEngine) BuildRefundSubmission(proof *OpeningProof) ([]
 		return nil, err
 	}
 	setPoolSource(refund, details.PoolOutputSatoshis, details.PoolLockingScript)
-	merged, err := mp.MergeArbitratedPoolBuyerSellerSignatures(refund, details.PoolOutputSatoshis, engine.roles(), proof.BuyerRefundTransactionSignature, proof.SellerRefundTransactionSignature)
+	merged, err := engine.mergeSpendSignatures(refund, details.PoolOutputSatoshis, "buyer", "seller", proof.BuyerRefundTransactionSignature, proof.SellerRefundTransactionSignature)
 	if err != nil {
 		return nil, err
 	}
@@ -633,8 +629,8 @@ func (engine *MultisigPoolEngine) parseUnsignedOrSignedState(rawTx []byte, proof
 	if err != nil {
 		return nil, err
 	}
-	if len(state.Inputs) != 1 || state.Inputs[0] == nil || len(state.Outputs) != 3 {
-		return nil, invalid("pool state must have one input and exactly three outputs")
+	if len(state.Inputs) != 1 || state.Inputs[0] == nil || len(state.Outputs) != 2 {
+		return nil, invalid("pool state must have one input and exactly two outputs")
 	}
 	if state.Inputs[0].SourceTXID == nil || hash32FromBytes(state.Inputs[0].SourceTXID.CloneBytes()) != details.FundingTxID || state.Inputs[0].SourceTxOutIndex != PoolOutputIndex {
 		return nil, invalid("pool state does not spend the opening pool outpoint")
@@ -642,7 +638,7 @@ func (engine *MultisigPoolEngine) parseUnsignedOrSignedState(rawTx []byte, proof
 	setPoolSource(state, details.PoolOutputSatoshis, details.PoolLockingScript)
 	unlocking := state.Inputs[0].UnlockingScript
 	state.Inputs[0].UnlockingScript = script.NewFromBytes(nil)
-	if err := engine.verifyCanonicalState(state, proof, details, state.Outputs[1].Satoshis, state.Outputs[2].Satoshis, state.Inputs[0].SequenceNumber, state.LockTime); err != nil {
+	if err := engine.verifyCanonicalState(state, proof, details, state.Outputs[1].Satoshis, state.Inputs[0].SequenceNumber, state.LockTime); err != nil {
 		return nil, err
 	}
 	state.Inputs[0].UnlockingScript = unlocking
@@ -650,13 +646,13 @@ func (engine *MultisigPoolEngine) parseUnsignedOrSignedState(rawTx []byte, proof
 }
 
 func (engine *MultisigPoolEngine) verifyOpeningState(state *tx.Transaction, fundingID []byte, outputIndex uint32, poolAmount, feeRate uint64) error {
-	if len(state.Outputs) != 3 || state.Inputs[0].SequenceNumber == finalPoolSequence {
+	if len(state.Outputs) != 2 || state.Inputs[0].SequenceNumber == finalPoolSequence {
 		return invalid("opening state shape is invalid")
 	}
 	if !bytes.Equal(state.Inputs[0].SourceTXID.CloneBytes(), fundingID) || state.Inputs[0].SourceTxOutIndex != outputIndex {
 		return invalid("opening state outpoint is invalid")
 	}
-	expected, err := mp.BuildArbitratedPoolOpeningState(fundingID, outputIndex, poolAmount, engine.roles(), state.LockTime, mp.FeeSatPerKB(feeRate))
+	expected, err := engine.buildOpeningState(fundingID, outputIndex, poolAmount, state.LockTime, mp.FeeSatPerKB(feeRate))
 	if err != nil {
 		return err
 	}
@@ -664,10 +660,7 @@ func (engine *MultisigPoolEngine) verifyOpeningState(state *tx.Transaction, fund
 	return compareUnsignedState(state, expected)
 }
 
-func (engine *MultisigPoolEngine) verifyCanonicalState(state *tx.Transaction, proof *OpeningProof, details *OpeningDetails, sellerAmount, arbiterAmount uint64, sequence, lockTime uint32) error {
-	if state.Outputs[2] == nil || state.Outputs[2].Satoshis != arbiterAmount {
-		return invalid("payment state arbiter output does not match its recorded amount")
-	}
+func (engine *MultisigPoolEngine) verifyCanonicalState(state *tx.Transaction, proof *OpeningProof, details *OpeningDetails, sellerAmount uint64, sequence, lockTime uint32) error {
 	if sequence == 0 {
 		return invalid("payment sequence is invalid")
 	}
@@ -680,9 +673,7 @@ func (engine *MultisigPoolEngine) verifyCanonicalState(state *tx.Transaction, pr
 	}
 	previous.Inputs[0].UnlockingScript = script.NewFromBytes(nil)
 	previous.Inputs[0].SequenceNumber = sequence - 1
-	previousSource := &tx.TransactionOutput{Satoshis: details.PoolOutputSatoshis, LockingScript: script.NewFromBytes(append([]byte(nil), details.PoolLockingScript...))}
-	lock := lockTime
-	expected, err := mp.BuildArbitratedPoolState(mp.ArbitratedPoolStateInput{Protocol: mp.Protocol, Version: mp.Version, PreviousRawTx: previous.Bytes(), PreviousSourceOutput: previousSource, Sequence: sequence, LockTime: &lock, SellerAmount: sellerAmount, ArbiterAmount: arbiterAmount, PoolAmount: details.PoolOutputSatoshis, Roles: engine.roles(), FeeRate: mp.FeeSatPerKB(proof.MinerFeeRateSatoshisPerKilobyte), PaymentProof: nil})
+	expected, err := engine.buildSpendState(previous, details.PoolOutputSatoshis, sellerAmount, sequence, lockTime, mp.FeeSatPerKB(proof.MinerFeeRateSatoshisPerKilobyte))
 	if err != nil {
 		return err
 	}
@@ -759,7 +750,7 @@ func (engine *MultisigPoolEngine) BuildPaymentUpdate(input PaymentUpdateInput) (
 		return nil, err
 	}
 	setPoolSource(previous, details.PoolOutputSatoshis, details.PoolLockingScript)
-	state, err := mp.BuildArbitratedPoolState(mp.ArbitratedPoolStateInput{Protocol: mp.Protocol, Version: mp.Version, PreviousRawTx: previous.Bytes(), PreviousSourceOutput: &tx.TransactionOutput{Satoshis: details.PoolOutputSatoshis, LockingScript: script.NewFromBytes(append([]byte(nil), details.PoolLockingScript...))}, Sequence: input.PaymentSequence, SellerAmount: input.SellerAmountAfterSatoshis, ArbiterAmount: 0, PoolAmount: details.PoolOutputSatoshis, Roles: engine.roles(), FeeRate: mp.FeeSatPerKB(input.Opening.MinerFeeRateSatoshisPerKilobyte), PaymentProof: nil})
+	state, err := engine.buildSpendState(previous, details.PoolOutputSatoshis, input.SellerAmountAfterSatoshis, input.PaymentSequence, previous.LockTime, mp.FeeSatPerKB(input.Opening.MinerFeeRateSatoshisPerKilobyte))
 	if err != nil {
 		return nil, err
 	}
@@ -901,11 +892,11 @@ func (engine *MultisigPoolEngine) signDigest(ctx context.Context, signer protoco
 	var valid bool
 	switch role {
 	case "buyer":
-		valid, err = mp.VerifyArbitratedPoolBuyerSignature(state, poolAmount, engine.roles(), result)
+		valid, err = engine.verifySpendSignature(state, poolAmount, "buyer", result)
 	case "seller":
-		valid, err = mp.VerifyArbitratedPoolSellerSignature(state, poolAmount, engine.roles(), result)
+		valid, err = engine.verifySpendSignature(state, poolAmount, "seller", result)
 	case "arbiter":
-		valid, err = mp.VerifyArbitratedPoolArbiterSignature(state, poolAmount, engine.roles(), result)
+		valid, err = engine.verifySpendSignature(state, poolAmount, "arbiter", result)
 	}
 	if err != nil {
 		return nil, err
@@ -999,11 +990,11 @@ func (engine *MultisigPoolEngine) verifyDetached(unsigned *UnsignedPayment, sig 
 	var ok bool
 	switch role {
 	case "buyer":
-		ok, err = mp.VerifyArbitratedPoolBuyerSignature(state, details.PoolOutputSatoshis, engine.roles(), sig)
+		ok, err = engine.verifySpendSignature(state, details.PoolOutputSatoshis, "buyer", sig)
 	case "seller":
-		ok, err = mp.VerifyArbitratedPoolSellerSignature(state, details.PoolOutputSatoshis, engine.roles(), sig)
+		ok, err = engine.verifySpendSignature(state, details.PoolOutputSatoshis, "seller", sig)
 	case "arbiter":
-		ok, err = mp.VerifyArbitratedPoolArbiterSignature(state, details.PoolOutputSatoshis, engine.roles(), sig)
+		ok, err = engine.verifySpendSignature(state, details.PoolOutputSatoshis, "arbiter", sig)
 	default:
 		return invalid("unsupported detached signature role")
 	}
@@ -1079,7 +1070,7 @@ func (engine *MultisigPoolEngine) validateUnsignedPayment(unsigned *UnsignedPaym
 	if err != nil {
 		return nil, err
 	}
-	if unsigned.RefundTemplateTxID != parsed.RefundTemplateTxID || unsigned.PaymentSequence != parsed.PaymentSequence || unsigned.BuyerAmountSatoshis != parsed.BuyerAmountSatoshis || unsigned.SellerAmountSatoshis != parsed.SellerAmountSatoshis || unsigned.ArbiterAmountSatoshis != parsed.ArbiterAmountSatoshis || unsigned.PoolOutputSatoshis != parsed.PoolOutputSatoshis || !bytes.Equal(unsigned.PoolLockingScript, parsed.PoolLockingScript) {
+	if unsigned.RefundTemplateTxID != parsed.RefundTemplateTxID || unsigned.PaymentSequence != parsed.PaymentSequence || unsigned.BuyerAmountSatoshis != parsed.BuyerAmountSatoshis || unsigned.SellerAmountSatoshis != parsed.SellerAmountSatoshis || unsigned.PoolOutputSatoshis != parsed.PoolOutputSatoshis || !bytes.Equal(unsigned.PoolLockingScript, parsed.PoolLockingScript) {
 		return nil, invalid("unsigned payment metadata does not match proof-bound raw transaction")
 	}
 	state, err := parseCanonicalTransaction(unsigned.RawTx)
@@ -1093,10 +1084,7 @@ func (engine *MultisigPoolEngine) validateUnsignedPayment(unsigned *UnsignedPaym
 	// This is the normal 001–006 payment path: the arbiter output must remain
 	// zero. Paid arbiter candidates belong exclusively to the 007 builder and
 	// its own validator in arbitration.go.
-	if parsed.ArbiterAmountSatoshis != 0 {
-		return nil, invalid("normal pool payment cannot pay the arbiter")
-	}
-	if err := engine.verifyCanonicalState(state, proof, details, state.Outputs[1].Satoshis, 0, state.Inputs[0].SequenceNumber, state.LockTime); err != nil {
+	if err := engine.verifyCanonicalState(state, proof, details, state.Outputs[1].Satoshis, state.Inputs[0].SequenceNumber, state.LockTime); err != nil {
 		return nil, err
 	}
 	return state, nil
@@ -1147,19 +1135,19 @@ func (engine *MultisigPoolEngine) mergeBuyerSeller(unsigned *UnsignedPayment, bu
 	if err != nil {
 		return nil, err
 	}
-	if ok, err := mp.VerifyArbitratedPoolBuyerSignature(state, details.PoolOutputSatoshis, engine.roles(), buyerSignature); err != nil || !ok {
+	if ok, err := engine.verifySpendSignature(state, details.PoolOutputSatoshis, "buyer", buyerSignature); err != nil || !ok {
 		if err != nil {
 			return nil, err
 		}
 		return nil, invalid("buyer transaction signature is invalid")
 	}
-	if ok, err := mp.VerifyArbitratedPoolSellerSignature(state, details.PoolOutputSatoshis, engine.roles(), sellerSignature); err != nil || !ok {
+	if ok, err := engine.verifySpendSignature(state, details.PoolOutputSatoshis, "seller", sellerSignature); err != nil || !ok {
 		if err != nil {
 			return nil, err
 		}
 		return nil, invalid("seller transaction signature is invalid")
 	}
-	merged, err := mp.MergeArbitratedPoolBuyerSellerSignatures(state, details.PoolOutputSatoshis, engine.roles(), buyerSignature, sellerSignature)
+	merged, err := engine.mergeSpendSignatures(state, details.PoolOutputSatoshis, "buyer", "seller", buyerSignature, sellerSignature)
 	if err != nil {
 		return nil, err
 	}
@@ -1187,19 +1175,19 @@ func (engine *MultisigPoolEngine) mergeSellerArbiter(unsigned *UnsignedPayment, 
 	if err != nil {
 		return nil, err
 	}
-	if ok, err := mp.VerifyArbitratedPoolSellerSignature(state, details.PoolOutputSatoshis, engine.roles(), sellerSignature); err != nil || !ok {
+	if ok, err := engine.verifySpendSignature(state, details.PoolOutputSatoshis, "seller", sellerSignature); err != nil || !ok {
 		if err != nil {
 			return nil, err
 		}
 		return nil, invalid("seller transaction signature is invalid")
 	}
-	if ok, err := mp.VerifyArbitratedPoolArbiterSignature(state, details.PoolOutputSatoshis, engine.roles(), arbiterSignature); err != nil || !ok {
+	if ok, err := engine.verifySpendSignature(state, details.PoolOutputSatoshis, "arbiter", arbiterSignature); err != nil || !ok {
 		if err != nil {
 			return nil, err
 		}
 		return nil, invalid("arbiter transaction signature is invalid")
 	}
-	merged, err := mp.MergeArbitratedPoolSellerArbiterSignatures(state, details.PoolOutputSatoshis, engine.roles(), sellerSignature, arbiterSignature)
+	merged, err := engine.mergeSpendSignatures(state, details.PoolOutputSatoshis, "seller", "arbiter", sellerSignature, arbiterSignature)
 	if err != nil {
 		return nil, err
 	}
@@ -1234,17 +1222,13 @@ func (engine *MultisigPoolEngine) BuildImmediateClose(input CloseInput) (*Unsign
 	if input.SellerAmountAfterSatoshis > details.PoolOutputSatoshis {
 		return nil, invalid("immediate close seller amount exceeds the pool capacity")
 	}
-	if input.SellerAmountAfterSatoshis+input.Base.BuyerAmountSatoshis+input.Base.ArbiterAmountSatoshis > details.PoolOutputSatoshis && input.SellerAmountAfterSatoshis > details.PoolOutputSatoshis-input.Base.ArbiterAmountSatoshis {
-		// 输出守恒由 canonical 状态构造保证；这里只拦截明显溢出。
-		return nil, invalid("immediate close seller amount overflows the pool outputs")
-	}
 	previous, err := parseCanonicalTransaction(input.Base.RawTx)
 	if err != nil {
 		return nil, err
 	}
 	setPoolSource(previous, details.PoolOutputSatoshis, details.PoolLockingScript)
 	locktime := finalPoolSequence
-	state, err := mp.BuildArbitratedPoolFinalState(mp.ArbitratedPoolStateInput{Protocol: mp.Protocol, Version: mp.Version, PreviousRawTx: previous.Bytes(), PreviousSourceOutput: &tx.TransactionOutput{Satoshis: details.PoolOutputSatoshis, LockingScript: script.NewFromBytes(append([]byte(nil), details.PoolLockingScript...))}, Sequence: finalPoolSequence, LockTime: &locktime, SellerAmount: input.SellerAmountAfterSatoshis, ArbiterAmount: 0, PoolAmount: details.PoolOutputSatoshis, Roles: engine.roles(), FeeRate: mp.FeeSatPerKB(input.Opening.MinerFeeRateSatoshisPerKilobyte), PaymentProof: nil})
+	state, err := engine.buildSpendState(previous, details.PoolOutputSatoshis, input.SellerAmountAfterSatoshis, finalPoolSequence, locktime, mp.FeeSatPerKB(input.Opening.MinerFeeRateSatoshisPerKilobyte))
 	if err != nil {
 		return nil, err
 	}
@@ -1326,15 +1310,8 @@ func (engine *MultisigPoolEngine) verifyComplete(state *PaymentState, proof *Ope
 	if err != nil {
 		return err
 	}
-	if state.RefundTemplateTxID != details.RefundTemplateTxID || state.PaymentSequence != parsed.Inputs[0].SequenceNumber || state.BuyerAmountSatoshis != parsed.Outputs[0].Satoshis || state.SellerAmountSatoshis != parsed.Outputs[1].Satoshis || state.ArbiterAmountSatoshis != parsed.Outputs[2].Satoshis {
+	if state.RefundTemplateTxID != details.RefundTemplateTxID || state.PaymentSequence != parsed.Inputs[0].SequenceNumber || state.BuyerAmountSatoshis != parsed.Outputs[0].Satoshis || state.SellerAmountSatoshis != parsed.Outputs[1].Satoshis {
 		return invalid("payment state metadata does not match transaction outputs")
-	}
-	// 普通 005 状态的仲裁输出必须为零；007 仲裁状态必须向仲裁方支付正数金额。
-	if arbitration && state.ArbiterAmountSatoshis == 0 {
-		return invalid("arbitrated payment must carry a positive arbiter amount")
-	}
-	if !arbitration && state.ArbiterAmountSatoshis != 0 {
-		return invalid("non-arbitrated payment cannot pay the arbiter")
 	}
 	if len(parsed.Inputs[0].UnlockingScript.Bytes()) == 0 {
 		return invalid("complete payment must contain two signatures")
@@ -1366,9 +1343,9 @@ func (engine *MultisigPoolEngine) verifyComplete(state *PaymentState, proof *Ope
 	unsigned.RefundTemplateTxID = state.RefundTemplateTxID
 	var rebuilt *tx.Transaction
 	if arbitration {
-		rebuilt, err = mp.MergeArbitratedPoolSellerArbiterSignatures(clearUnlocking(parsed), details.PoolOutputSatoshis, engine.roles(), sigs[0], sigs[1])
+		rebuilt, err = engine.mergeSpendSignatures(clearUnlocking(parsed), details.PoolOutputSatoshis, "seller", "arbiter", sigs[0], sigs[1])
 	} else {
-		rebuilt, err = mp.MergeArbitratedPoolBuyerSellerSignatures(clearUnlocking(parsed), details.PoolOutputSatoshis, engine.roles(), sigs[0], sigs[1])
+		rebuilt, err = engine.mergeSpendSignatures(clearUnlocking(parsed), details.PoolOutputSatoshis, "buyer", "seller", sigs[0], sigs[1])
 	}
 	if err != nil || !bytes.Equal(rebuilt.Bytes(), parsed.Bytes()) {
 		if err != nil {
@@ -1384,7 +1361,7 @@ func (engine *MultisigPoolEngine) stateFromTransaction(state *tx.Transaction, pr
 	if err != nil {
 		return nil, err
 	}
-	result := &PaymentState{RefundTemplateTxID: details.RefundTemplateTxID, RawTx: state.Bytes(), PaymentSequence: state.Inputs[0].SequenceNumber, BuyerAmountSatoshis: state.Outputs[0].Satoshis, SellerAmountSatoshis: state.Outputs[1].Satoshis, ArbiterAmountSatoshis: state.Outputs[2].Satoshis, PoolOutputSatoshis: details.PoolOutputSatoshis, PoolLockingScript: append([]byte(nil), details.PoolLockingScript...)}
+	result := &PaymentState{RefundTemplateTxID: details.RefundTemplateTxID, RawTx: state.Bytes(), PaymentSequence: state.Inputs[0].SequenceNumber, BuyerAmountSatoshis: state.Outputs[0].Satoshis, SellerAmountSatoshis: state.Outputs[1].Satoshis, PoolOutputSatoshis: details.PoolOutputSatoshis, PoolLockingScript: append([]byte(nil), details.PoolLockingScript...)}
 	sigs, err := transactionSignatures(state)
 	if err != nil || len(sigs) != 2 {
 		return nil, invalid("complete payment must contain exactly two signatures")
@@ -1423,7 +1400,6 @@ func (engine *MultisigPoolEngine) signatureRole(unsigned *tx.Transaction, sig []
 	if unsigned == nil || len(unsigned.Inputs) != 1 || unsigned.Inputs[0] == nil || unsigned.Inputs[0].SourceTxOutput() == nil {
 		return "", invalid("payment source output is required for signature identification")
 	}
-	roles := engine.roles()
 	poolAmount := unsigned.Inputs[0].SourceTxOutput().Satoshis
 	checks := []string{"buyer", "seller", "arbiter"}
 	var match string
@@ -1435,11 +1411,11 @@ func (engine *MultisigPoolEngine) signatureRole(unsigned *tx.Transaction, sig []
 		var err error
 		switch role {
 		case "buyer":
-			ok, err = mp.VerifyArbitratedPoolBuyerSignature(unsigned, poolAmount, roles, sig)
+			ok, err = engine.verifySpendSignature(unsigned, poolAmount, "buyer", sig)
 		case "seller":
-			ok, err = mp.VerifyArbitratedPoolSellerSignature(unsigned, poolAmount, roles, sig)
+			ok, err = engine.verifySpendSignature(unsigned, poolAmount, "seller", sig)
 		case "arbiter":
-			ok, err = mp.VerifyArbitratedPoolArbiterSignature(unsigned, poolAmount, roles, sig)
+			ok, err = engine.verifySpendSignature(unsigned, poolAmount, "arbiter", sig)
 		}
 		if err != nil {
 			continue
@@ -1458,10 +1434,10 @@ func (engine *MultisigPoolEngine) signatureRole(unsigned *tx.Transaction, sig []
 }
 
 func unsignedFromTx(state *tx.Transaction, details *OpeningDetails, sequence uint32) *UnsignedPayment {
-	return &UnsignedPayment{RefundTemplateTxID: details.RefundTemplateTxID, RawTx: state.Bytes(), PaymentSequence: sequence, BuyerAmountSatoshis: state.Outputs[0].Satoshis, SellerAmountSatoshis: state.Outputs[1].Satoshis, ArbiterAmountSatoshis: state.Outputs[2].Satoshis, PoolOutputSatoshis: details.PoolOutputSatoshis, PoolLockingScript: append([]byte(nil), details.PoolLockingScript...)}
+	return &UnsignedPayment{RefundTemplateTxID: details.RefundTemplateTxID, RawTx: state.Bytes(), PaymentSequence: sequence, BuyerAmountSatoshis: state.Outputs[0].Satoshis, SellerAmountSatoshis: state.Outputs[1].Satoshis, PoolOutputSatoshis: details.PoolOutputSatoshis, PoolLockingScript: append([]byte(nil), details.PoolLockingScript...)}
 }
 func (engine *MultisigPoolEngine) signedFromTx(state *tx.Transaction, unsigned *UnsignedPayment, buyer, seller, arbiter []byte) *SignedPayment {
-	return &SignedPayment{State: PaymentState{RefundTemplateTxID: unsigned.RefundTemplateTxID, RawTx: state.Bytes(), PaymentSequence: state.Inputs[0].SequenceNumber, BuyerAmountSatoshis: state.Outputs[0].Satoshis, SellerAmountSatoshis: state.Outputs[1].Satoshis, ArbiterAmountSatoshis: state.Outputs[2].Satoshis, BuyerTransactionSignature: append([]byte(nil), buyer...), SellerTransactionSignature: append([]byte(nil), seller...), ArbiterTransactionSignature: append([]byte(nil), arbiter...), PoolOutputSatoshis: unsigned.PoolOutputSatoshis, PoolLockingScript: append([]byte(nil), unsigned.PoolLockingScript...)}, RawTx: state.Bytes()}
+	return &SignedPayment{State: PaymentState{RefundTemplateTxID: unsigned.RefundTemplateTxID, RawTx: state.Bytes(), PaymentSequence: state.Inputs[0].SequenceNumber, BuyerAmountSatoshis: state.Outputs[0].Satoshis, SellerAmountSatoshis: state.Outputs[1].Satoshis, BuyerTransactionSignature: append([]byte(nil), buyer...), SellerTransactionSignature: append([]byte(nil), seller...), ArbiterTransactionSignature: append([]byte(nil), arbiter...), PoolOutputSatoshis: unsigned.PoolOutputSatoshis, PoolLockingScript: append([]byte(nil), unsigned.PoolLockingScript...)}, RawTx: state.Bytes()}
 }
 
 func (engine *MultisigPoolEngine) lockBytes() []byte {

@@ -39,7 +39,7 @@ func TestPrepareRejectsTamperedSellerArbitrationClaimSignature(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mustArbiterWorkflow(t).PrepareArbitration(testFacts(), rawKind8, protocol.Satoshis(testArbitrationFeeSat)); !protocol.IsCode(err, protocol.CodeInvalidSignature) {
+	if _, err := mustArbiterWorkflow(t).PrepareArbitration(testFacts(), rawKind8); !protocol.IsCode(err, protocol.CodeInvalidSignature) {
 		t.Fatalf("tampered Seller Claim signature was not rejected as invalid signature: %v", err)
 	}
 }
@@ -51,7 +51,7 @@ func TestPrepareRejectsWrongArbiterAcceptsMatureRefund(t *testing.T) {
 		t.Fatal(err)
 	}
 	wrongWorkflow := mustArbiterWorkflowWithKey(t, "44")
-	if _, err := wrongWorkflow.PrepareArbitration(testFacts(), rawKind8, protocol.Satoshis(testArbitrationFeeSat)); !protocol.IsCode(err, protocol.CodeUnauthorized) {
+	if _, err := wrongWorkflow.PrepareArbitration(testFacts(), rawKind8); !protocol.IsCode(err, protocol.CodeUnauthorized) {
 		t.Fatalf("Claim naming another arbiter key error = %v, want unauthorized", err)
 	}
 	expired := makeArbitrationEvidenceWithExpiry(t, uint32(time.Now().UTC().Add(-time.Hour).Unix()))
@@ -59,7 +59,7 @@ func TestPrepareRejectsWrongArbiterAcceptsMatureRefund(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mustArbiterWorkflow(t).PrepareArbitration(testFacts(), expiredRawKind8, protocol.Satoshis(testArbitrationFeeSat)); err != nil {
+	if _, err := mustArbiterWorkflow(t).PrepareArbitration(testFacts(), expiredRawKind8); err != nil {
 		t.Fatalf("offline evidence with mature refund rejected: %v", err)
 	}
 }
@@ -71,7 +71,7 @@ func mustSignPrepared(t *testing.T, evidence arbitrationEvidence) (*arbiter.Work
 	if err != nil {
 		t.Fatal(err)
 	}
-	prepared, err := workflow.PrepareArbitration(testFacts(), rawKind8, protocol.Satoshis(testArbitrationFeeSat))
+	prepared, err := workflow.PrepareArbitration(testFacts(), rawKind8)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,14 +93,9 @@ func TestSignPreparedRejectsTamperedCustodyEvidence(t *testing.T) {
 			view := p.ArbitrationClaimID()
 			view[0] ^= 0xff
 		}},
-		{"frozen fee", func(p *arbiter.PreparedArbitration) {
-			fee := p.FeeSatoshis()
-			fee += 1
-			_ = fee
-		}},
-		{"third output amount", func(p *arbiter.PreparedArbitration) {
+		{"seller output amount", func(p *arbiter.PreparedArbitration) {
 			unsigned := mustUnsignedForPrepared(t, p)
-			unsigned.ArbiterAmountSatoshis += 1
+			unsigned.SellerAmountSatoshis += 1
 		}},
 		{"authorization ID", func(p *arbiter.PreparedArbitration) {
 			view := p.PaymentAuthorizationID()
@@ -180,8 +175,8 @@ func TestReceiptBindingRejectsAnyByteChange(t *testing.T) {
 	arbiterPubKey := evidence.keys[2].PubKey().Compressed()
 
 	receiptMutations := map[string]func(receipt *arbitration.ArbitrationReceipt){
-		"claim id":       func(r *arbitration.ArbitrationReceipt) { r.ArbitrationClaimID[0] ^= 1 },
-		"arbiter amount": func(r *arbitration.ArbitrationReceipt) { r.ArbiterAmountSatoshis += 1 },
+		"claim id": func(r *arbitration.ArbitrationReceipt) { r.ArbitrationClaimID[0] ^= 1 },
+
 		"transaction sig": func(r *arbitration.ArbitrationReceipt) {
 			r.ArbiterPaymentTransactionSignature[len(r.ArbiterPaymentTransactionSignature)-1] ^= 1
 		},
@@ -257,7 +252,7 @@ func TestReceiptSignatureCannotBeReusedAcrossClaims(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	preparedFirst, err := workflow.PrepareArbitration(testFacts(), firstRawKind8, protocol.Satoshis(testArbitrationFeeSat))
+	preparedFirst, err := workflow.PrepareArbitration(testFacts(), firstRawKind8)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -265,7 +260,7 @@ func TestReceiptSignatureCannotBeReusedAcrossClaims(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	preparedSecond, err := workflow.PrepareArbitration(testFacts(), secondRawKind8, protocol.Satoshis(testArbitrationFeeSat))
+	preparedSecond, err := workflow.PrepareArbitration(testFacts(), secondRawKind8)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -377,7 +372,7 @@ func TestArbitrationPayloadCountMatrix(t *testing.T) {
 			}
 			continue
 		}
-		_, err = mustArbiterWorkflow(t).PrepareArbitration(testFacts(), rawKind8, protocol.Satoshis(testArbitrationFeeSat))
+		_, err = mustArbiterWorkflow(t).PrepareArbitration(testFacts(), rawKind8)
 		if wantAccept && err != nil {
 			t.Fatalf("legal %d-payload request was rejected: %v", count, err)
 		}
@@ -401,7 +396,7 @@ func TestPrepareRejectsPayloadOrderSizeAndCountMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := workflow.PrepareArbitration(testFacts(), rawSwapped, protocol.Satoshis(testArbitrationFeeSat)); !protocol.IsCode(err, protocol.CodeInvalidEvidence) {
+	if _, err := workflow.PrepareArbitration(testFacts(), rawSwapped); !protocol.IsCode(err, protocol.CodeInvalidEvidence) {
 		t.Fatalf("swapped payload order was accepted: %v", err)
 	}
 
@@ -410,7 +405,7 @@ func TestPrepareRejectsPayloadOrderSizeAndCountMismatch(t *testing.T) {
 	empty.request.ContentPayloadsCBOR = emptyBundle
 	// 非法 bundle 无法通过严格 MarshalRequest，需按外壳手工拼装 exact 字节。
 	rawEmpty := mustMarshalRequest(t, empty.request)
-	if _, err := workflow.PrepareArbitration(testFacts(), rawEmpty, protocol.Satoshis(testArbitrationFeeSat)); !protocol.IsCode(err, protocol.CodeInvalidEvidence) {
+	if _, err := workflow.PrepareArbitration(testFacts(), rawEmpty); !protocol.IsCode(err, protocol.CodeInvalidEvidence) {
 		t.Fatalf("empty payload item was accepted: %v", err)
 	}
 
@@ -419,7 +414,7 @@ func TestPrepareRejectsPayloadOrderSizeAndCountMismatch(t *testing.T) {
 	oversized := makeArbitrationEvidenceWithPayloads(t, [][]byte{digestOne[:]}, [][]byte{first})
 	oversized.request.ContentPayloadsCBOR = oversizedBundle
 	rawOversized := mustMarshalRequest(t, oversized.request)
-	if _, err := workflow.PrepareArbitration(testFacts(), rawOversized, protocol.Satoshis(testArbitrationFeeSat)); !protocol.IsCode(err, protocol.CodeInvalidEvidence) {
+	if _, err := workflow.PrepareArbitration(testFacts(), rawOversized); !protocol.IsCode(err, protocol.CodeInvalidEvidence) {
 		t.Fatalf("oversized payload item was accepted: %v", err)
 	}
 
@@ -428,7 +423,7 @@ func TestPrepareRejectsPayloadOrderSizeAndCountMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := workflow.PrepareArbitration(testFacts(), rawMismatch, protocol.Satoshis(testArbitrationFeeSat)); !protocol.IsCode(err, protocol.CodeInvalidEvidence) {
+	if _, err := workflow.PrepareArbitration(testFacts(), rawMismatch); !protocol.IsCode(err, protocol.CodeInvalidEvidence) {
 		t.Fatalf("payload/hash count mismatch was accepted: %v", err)
 	}
 }
@@ -497,7 +492,7 @@ func TestDeadlineDoesNotGateOfflinePrepareOrSigning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := workflow.PrepareArbitration(prepareFacts, exactRawKind8, protocol.Satoshis(testArbitrationFeeSat)); err != nil {
+	if _, err := workflow.PrepareArbitration(prepareFacts, exactRawKind8); err != nil {
 		t.Fatalf("offline prepare at deadline rejected: %v", err)
 	}
 
@@ -506,7 +501,7 @@ func TestDeadlineDoesNotGateOfflinePrepareOrSigning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prepared, err := workflow.PrepareArbitration(prepareFacts, beforeRawKind8, protocol.Satoshis(testArbitrationFeeSat))
+	prepared, err := workflow.PrepareArbitration(prepareFacts, beforeRawKind8)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -633,7 +628,7 @@ func TestPreparedArbitrationGettersReturnDeepCopies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prepared, err := mustArbiterWorkflow(t).PrepareArbitration(testFacts(), rawKind8, protocol.Satoshis(testArbitrationFeeSat))
+	prepared, err := mustArbiterWorkflow(t).PrepareArbitration(testFacts(), rawKind8)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -819,7 +814,7 @@ func TestStoredCustodyPairCrossSplicingIsRejected(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	preparedFirst, err := workflow.PrepareArbitration(testFacts(), firstRawKind8, protocol.Satoshis(testArbitrationFeeSat))
+	preparedFirst, err := workflow.PrepareArbitration(testFacts(), firstRawKind8)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -827,7 +822,7 @@ func TestStoredCustodyPairCrossSplicingIsRejected(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	preparedSecond, err := workflow.PrepareArbitration(testFacts(), secondRawKind8, protocol.Satoshis(testArbitrationFeeSat))
+	preparedSecond, err := workflow.PrepareArbitration(testFacts(), secondRawKind8)
 	if err != nil {
 		t.Fatal(err)
 	}

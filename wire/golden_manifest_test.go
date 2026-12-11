@@ -154,14 +154,11 @@ func buildGoldenManifest(t *testing.T) *goldenManifest {
 	add(wire.PaymentUpdate, "payment_update", updateArtifact, nil)
 
 	request8, arbiter := wireArbitrationEvidence(t)
-	const arbitrationFee = protocol.Satoshis(500)
-	prepared, err := arbiter.PrepareArbitration(mustGoldenFacts(), func() []byte {
-		raw, err := arbitration.MarshalRequest(request8)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return raw
-	}(), arbitrationFee)
+	rawRequest8, err := arbitration.MarshalRequest(request8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := arbiter.PrepareArbitration(mustGoldenFacts(), rawRequest8)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -157,7 +157,7 @@ func (workflow *workflow) CompletePoolOpening(checkpoint *openingCheckpoint, raw
 	if err != nil {
 		return nil, protocol.Wrap(fmt.Errorf("parse initial pool state: %v", err), op, protocol.CodeInvalidEvidence, 3, "")
 	}
-	if initial.PaymentSequence != 2 || initial.SellerAmountSatoshis != 0 || initial.ArbiterAmountSatoshis != 0 {
+	if initial.PaymentSequence != 2 || initial.SellerAmountSatoshis != 0 {
 		return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 3, "payment_state", "refund transaction is not the initial pool state")
 	}
 	verifiedOpening, err := pool.VerifyOpeningProof(proof)

@@ -17,17 +17,15 @@ import (
 )
 
 // PreparedArbitrationEvidence 是已完整验证但尚未签名的普通仲裁证据包：
-// exact Kind 8、按显式正费用独立重建的 candidate、Claim ID 与冻结费用。
+// exact Kind 8、独立重建的双输出交易和 Claim ID。
 // 应用可直接序列化持久化；SignPreparedArbitration 必须从它重新验证全部证据。
 type PreparedArbitrationEvidence struct {
 	// RawKind8 是卖方发来的 exact Kind 8 托管请求字节。
 	RawKind8 []byte
-	// CandidateRaw 是从 Claim primitives 按显式费用唯一重建的未签名仲裁交易原文。
+	// CandidateRaw 是从 Claim primitives 唯一重建的未签名仲裁交易原文。
 	CandidateRaw []byte
 	// ArbitrationClaimID = SHA-256(exact arbitration_claim_cbor)，托管记录身份。
 	ArbitrationClaimID protocol.ArbitrationClaimID
-	// FeeSatoshis 是本次仲裁的绝对仲裁费（正数，聪）。
-	FeeSatoshis protocol.Satoshis
 }
 
 // SignedArbitrationEvidence 是签名阶段产出的普通证据包：冻结的 Prepare 证据、
@@ -43,31 +41,28 @@ type SignedArbitrationEvidence struct {
 }
 
 // PrepareArbitration 离线校验 exact Kind 8 的签名、内容哈希、角色与金额，
-// 按调用方给出的正仲裁费独立重建 candidate；不查询链状态或读取时间事实。
+// 独立重建双输出结算交易；不查询链状态或读取时间事实。
 // deadline/退款锁是证据字段，不作为仲裁服务拒签条件；签名不保证链上可兑现。
 // 应用须先持久化此证据包，再调用 SignPreparedArbitration。
-func PrepareArbitration(rawKind8 []byte, fee protocol.Satoshis) (*PreparedArbitrationEvidence, error) {
-	if fee == 0 {
-		return nil, protocol.Errorf("arbiter.PrepareArbitration", protocol.CodeInvalidEvidence, 8, "fee_satoshis", "successful arbitration requires a positive arbiter amount")
-	}
+func PrepareArbitration(rawKind8 []byte) (*PreparedArbitrationEvidence, error) {
 	request, err := arbitration.UnmarshalRequest(rawKind8)
 	if err != nil {
 		return nil, err
 	}
-	_, _, _, unsigned, claimID, _, _, err := arbitration.ValidateRequestEvidence(request, uint64(fee))
+	_, _, _, unsigned, claimID, _, _, err := arbitration.ValidateRequestEvidence(request)
 	if err != nil {
 		return nil, err
 	}
-	return &PreparedArbitrationEvidence{RawKind8: bytes.Clone(rawKind8), CandidateRaw: bytes.Clone(unsigned.RawTx), ArbitrationClaimID: claimID, FeeSatoshis: fee}, nil
+	return &PreparedArbitrationEvidence{RawKind8: bytes.Clone(rawKind8), CandidateRaw: bytes.Clone(unsigned.RawTx), ArbitrationClaimID: claimID}, nil
 }
 
 // SignPreparedArbitration 是先持久化后的签名步骤：从冻结的 exact Kind 8 字节
-// 独立重建交易与 digest，重新比较 Claim ID、费用、角色
+// 独立重建交易与 digest，重新比较 Claim ID、角色
 // 与 candidate，然后按固定顺序签名——先仲裁交易签名，再编码回执，
 // 最后生成并自验统一回执消息签名。绝不信任缓存的 mutable candidate。
 func SignPreparedArbitration(ctx context.Context, prepared PreparedArbitrationEvidence, signer protocol.Signer) (*SignedArbitrationEvidence, error) {
 	const op = "arbiter.SignPreparedArbitration"
-	internal, err := restorePreparedArbitration(prepared.RawKind8, prepared.FeeSatoshis)
+	internal, err := restorePreparedArbitration(prepared.RawKind8)
 	if err != nil {
 		return nil, err
 	}
@@ -166,7 +161,7 @@ func BuildAvailableRetrieval(ctx context.Context, requestID protocol.ContentRetr
 	return wire.EncodeContentRetrievalResponse(response)
 }
 
-// CompleteArbitratedPayment 从签名证据包重建 paid candidate 并合并 Seller/Arbiter
+// CompleteArbitratedPayment 从签名证据包重建双输出交易 并合并 Seller/Arbiter
 // 双签名：重建、回执重验与双签名验证全部在 pool 内部一次完成；返回完整仲裁交易
 // 原文，是否广播由应用决定。调用方提供卖方对同一 candidate 的 detached 交易签名。
 func CompleteArbitratedPayment(signed SignedArbitrationEvidence, sellerSignature []byte) ([]byte, error) {
@@ -175,7 +170,7 @@ func CompleteArbitratedPayment(signed SignedArbitrationEvidence, sellerSignature
 	if err != nil {
 		return nil, err
 	}
-	_, _, _, unsigned, claimID, _, keys, err := arbitration.ValidateRequestEvidence(request, uint64(signed.Prepared.FeeSatoshis))
+	_, _, _, unsigned, claimID, _, keys, err := arbitration.ValidateRequestEvidence(request)
 	if err != nil {
 		return nil, err
 	}
@@ -219,6 +214,5 @@ func clonePreparedEvidence(evidence PreparedArbitrationEvidence) PreparedArbitra
 		RawKind8:           bytes.Clone(evidence.RawKind8),
 		CandidateRaw:       bytes.Clone(evidence.CandidateRaw),
 		ArbitrationClaimID: evidence.ArbitrationClaimID,
-		FeeSatoshis:        evidence.FeeSatoshis,
 	}
 }

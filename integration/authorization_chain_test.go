@@ -99,7 +99,7 @@ func TestAuthorizationIDIdenticalAcross004005And007(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prepared, err := f.Arbiter.PrepareArbitration(testFacts(testBaseTime), rawKind8.Bytes(), testArbitrationFeeSatoshis)
+	prepared, err := f.Arbiter.PrepareArbitration(testFacts(testBaseTime), rawKind8.Bytes())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +122,7 @@ func TestAuthorizationIDIdenticalAcross004005And007(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if receipt.ArbitrationClaimID != claimID || receipt.ArbiterAmountSatoshis != uint64(testArbitrationFeeSatoshis) {
+	if receipt.ArbitrationClaimID != claimID {
 		t.Fatal("007 receipt does not bind the exact Claim ID and the frozen positive fee")
 	}
 }

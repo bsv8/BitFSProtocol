@@ -19,7 +19,6 @@ import (
 	tx "github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/transaction/template/p2pkh"
 	"github.com/bsv8/BitFSProtocol/protocol"
-	mp "github.com/bsv8/MultisigPool/v4/pkg"
 	libs "github.com/bsv8/MultisigPool/v4/pkg/libs"
 )
 
@@ -95,12 +94,7 @@ func ValidateArbitrationClaimStructure(poolOutputSatoshis uint64, poolOutputLock
 	return validateArbitrationClaimContext(poolOutputSatoshis, poolOutputLockingScript, refundTemplateRaw, paymentSequence, sellerAmountAfterSatoshis)
 }
 
-// validateArbitrationClaimContext performs the pure Claim-structure checks of
-// the 007 candidate: source context, role scripts, canonical refund template
-// with zero Seller/Arbiter initial amounts, sequence ordering, and the Seller
-// balance boundary. It deliberately does not depend on any arbitration fee so
-// evidence validation never needs a placeholder amount; the public success
-// builder additionally requires a positive fee.
+// validateArbitrationClaimContext 验证退款模板、资金池角色和卖方金额的绑定。
 func validateArbitrationClaimContext(poolOutputSatoshis uint64, poolOutputLockingScript, refundTemplateRaw []byte, paymentSequence uint32, sellerAmountAfterSatoshis uint64) error {
 	if poolOutputSatoshis == 0 || len(poolOutputLockingScript) == 0 || len(refundTemplateRaw) == 0 {
 		return invalid("arbitration source context and refund template are required")
@@ -108,7 +102,7 @@ func validateArbitrationClaimContext(poolOutputSatoshis uint64, poolOutputLockin
 	if len(refundTemplateRaw) > maxArbitrationRefundTemplateBytes {
 		return invalid("arbitration refund template exceeds the protocol size limit")
 	}
-	keys, err := ParseArbitratedPoolLockingScript(poolOutputLockingScript)
+	engine, err := NewMultisigPoolEngineFromPoolLockingScript(poolOutputLockingScript)
 	if err != nil {
 		return err
 	}
@@ -116,8 +110,8 @@ func validateArbitrationClaimContext(poolOutputSatoshis uint64, poolOutputLockin
 	if err != nil {
 		return err
 	}
-	if len(refund.Inputs) != 1 || refund.Inputs[0] == nil || refund.Inputs[0].SourceTXID == nil || len(refund.Outputs) != 3 {
-		return invalid("refund template must have one input and exactly three outputs")
+	if len(refund.Inputs) != 1 || refund.Inputs[0] == nil || refund.Inputs[0].SourceTXID == nil || len(refund.Outputs) != 2 {
+		return invalid("refund template must have one input and exactly two outputs")
 	}
 	sourceTxID := refund.Inputs[0].SourceTXID.CloneBytes()
 	if len(sourceTxID) != sha256.Size || isZeroBytes(sourceTxID) {
@@ -136,7 +130,7 @@ func validateArbitrationClaimContext(poolOutputSatoshis uint64, poolOutputLockin
 		return invalid("arbitration payment sequence must extend the refund sequence")
 	}
 
-	roleScripts, err := arbitrationRoleScripts(keys)
+	roleScripts, err := settlementScripts(engine.buyer, engine.seller)
 	if err != nil {
 		return err
 	}
@@ -145,18 +139,14 @@ func validateArbitrationClaimContext(poolOutputSatoshis uint64, poolOutputLockin
 			return invalid(fmt.Sprintf("refund template output %d does not match its role script", index))
 		}
 	}
-	if refund.Outputs[1].Satoshis != 0 || refund.Outputs[2].Satoshis != 0 {
-		return invalid("refund template seller and arbiter outputs must be zero")
+	if refund.Outputs[1].Satoshis != 0 {
+		return invalid("refund template seller output must be zero")
 	}
 	refundOutputs := refund.Outputs[0].Satoshis
 	if refund.Outputs[1].Satoshis > ^uint64(0)-refundOutputs {
 		return invalid("refund template output amount overflows")
 	}
 	refundOutputs += refund.Outputs[1].Satoshis
-	if refund.Outputs[2].Satoshis > ^uint64(0)-refundOutputs {
-		return invalid("refund template output amount overflows")
-	}
-	refundOutputs += refund.Outputs[2].Satoshis
 	if refundOutputs > poolOutputSatoshis {
 		return invalid("refund template outputs exceed the claimed pool output")
 	}
@@ -168,14 +158,9 @@ func validateArbitrationClaimContext(poolOutputSatoshis uint64, poolOutputLockin
 	return nil
 }
 
-// BuildArbitrationPaymentFromClaim is the sole 007 candidate builder over
-// the fixed MultisigPool transaction rules.  It
-// accepts only source amount, source locking script, refund template bytes,
-// target sequence, the absolute seller amount, and the explicit absolute
-// arbiter fee.  A successful 007 requires a positive arbiter amount; zero is
-// never accepted here.  Source metadata is added to the in-memory transaction
-// solely for ForkID sighash calculation and is never serialized into RawTx.
-func BuildArbitrationPaymentFromClaim(poolOutputSatoshis uint64, poolOutputLockingScript, refundTemplateRaw []byte, paymentSequence uint32, sellerAmountAfterSatoshis uint64, arbiterAmountSatoshis uint64) (*UnsignedPayment, error) {
+// BuildArbitrationPaymentFromClaim 从规范退款模板重建仲裁候选，保留模板矿工费，
+// 将授权金额分给卖方，其余可花费余额分给买方。
+func BuildArbitrationPaymentFromClaim(poolOutputSatoshis uint64, poolOutputLockingScript, refundTemplateRaw []byte, paymentSequence uint32, sellerAmountAfterSatoshis uint64) (*UnsignedPayment, error) {
 	if err := validateArbitrationClaimContext(poolOutputSatoshis, poolOutputLockingScript, refundTemplateRaw, paymentSequence, sellerAmountAfterSatoshis); err != nil {
 		return nil, err
 	}
@@ -183,17 +168,11 @@ func BuildArbitrationPaymentFromClaim(poolOutputSatoshis uint64, poolOutputLocki
 	if err != nil {
 		return nil, err
 	}
-	refundOutputs := refund.Outputs[0].Satoshis + refund.Outputs[1].Satoshis + refund.Outputs[2].Satoshis
+	refundOutputs := refund.Outputs[0].Satoshis + refund.Outputs[1].Satoshis
 	refundFeeSatoshis := poolOutputSatoshis - refundOutputs
 	spendableSatoshis := poolOutputSatoshis - refundFeeSatoshis
 	remainingAfterSellerSatoshis := spendableSatoshis - sellerAmountAfterSatoshis
-	if arbiterAmountSatoshis == 0 {
-		return nil, invalid("arbitration payment requires a positive arbiter amount")
-	}
-	if arbiterAmountSatoshis > remainingAfterSellerSatoshis {
-		return nil, insufficientBalance()
-	}
-	buyerAmountSatoshis := remainingAfterSellerSatoshis - arbiterAmountSatoshis
+	buyerAmountSatoshis := remainingAfterSellerSatoshis
 
 	sourceTxID := refund.Inputs[0].SourceTXID.CloneBytes()
 	candidate, err := parseCanonicalTransaction(refundTemplateRaw)
@@ -203,7 +182,6 @@ func BuildArbitrationPaymentFromClaim(poolOutputSatoshis uint64, poolOutputLocki
 	candidate.Inputs[0].SequenceNumber = paymentSequence
 	candidate.Outputs[0].Satoshis = buyerAmountSatoshis
 	candidate.Outputs[1].Satoshis = sellerAmountAfterSatoshis
-	candidate.Outputs[2].Satoshis = arbiterAmountSatoshis
 	setPoolSource(candidate, poolOutputSatoshis, poolOutputLockingScript)
 	unsignedRaw := candidate.Bytes()
 	refundID := RefundTemplateTxID(refund.TxID().CloneBytes())
@@ -213,7 +191,6 @@ func BuildArbitrationPaymentFromClaim(poolOutputSatoshis uint64, poolOutputLocki
 		PaymentSequence:       paymentSequence,
 		BuyerAmountSatoshis:   buyerAmountSatoshis,
 		SellerAmountSatoshis:  sellerAmountAfterSatoshis,
-		ArbiterAmountSatoshis: arbiterAmountSatoshis,
 		PoolOutputSatoshis:    poolOutputSatoshis,
 		PoolLockingScript:     append([]byte(nil), poolOutputLockingScript...),
 		arbitrationSourceTxID: append([]byte(nil), sourceTxID...),
@@ -222,24 +199,16 @@ func BuildArbitrationPaymentFromClaim(poolOutputSatoshis uint64, poolOutputLocki
 	return unsigned, nil
 }
 
-func arbitrationRoleScripts(keys MultisigPoolPublicKeys) ([][]byte, error) {
-	parsed := make([]*ec.PublicKey, 3)
-	for index, raw := range [][]byte{keys.BuyerPublicKey, keys.SellerPublicKey, keys.ArbiterPublicKey} {
-		key, err := protocol.ParseCompressedPubKey(raw)
-		if err != nil {
-			return nil, err
-		}
-		parsed[index] = key
-	}
-	result := make([][]byte, 3)
-	for index, key := range parsed {
+func settlementScripts(buyer, seller *ec.PublicKey) ([2][]byte, error) {
+	var result [2][]byte
+	for index, key := range []*ec.PublicKey{buyer, seller} {
 		address, err := libs.GetAddressFromPublicKey(key, false)
 		if err != nil {
-			return nil, err
+			return result, err
 		}
 		locking, err := p2pkh.Lock(address)
 		if err != nil {
-			return nil, err
+			return result, err
 		}
 		result[index] = append([]byte(nil), locking.Bytes()...)
 	}
@@ -263,16 +232,16 @@ func (engine *MultisigPoolEngine) validateArbitrationUnsignedPayment(unsigned *U
 	if err != nil {
 		return nil, err
 	}
-	if len(state.Inputs) != 1 || state.Inputs[0] == nil || len(state.Outputs) != 3 {
-		return nil, invalid("arbitration payment must have one input and three outputs")
+	if len(state.Inputs) != 1 || state.Inputs[0] == nil || len(state.Outputs) != 2 {
+		return nil, invalid("arbitration payment must have one input and two outputs")
 	}
 	if state.Inputs[0].UnlockingScript != nil && len(state.Inputs[0].UnlockingScript.Bytes()) != 0 {
 		return nil, invalid("arbitration payment must be unsigned")
 	}
-	if state.Inputs[0].SequenceNumber != unsigned.PaymentSequence || state.Outputs[0].Satoshis != unsigned.BuyerAmountSatoshis || state.Outputs[1].Satoshis != unsigned.SellerAmountSatoshis || state.Outputs[2].Satoshis != unsigned.ArbiterAmountSatoshis {
+	if state.Inputs[0].SequenceNumber != unsigned.PaymentSequence || state.Outputs[0].Satoshis != unsigned.BuyerAmountSatoshis || state.Outputs[1].Satoshis != unsigned.SellerAmountSatoshis {
 		return nil, invalid("arbitration payment metadata does not match raw transaction")
 	}
-	if unsigned.ArbiterAmountSatoshis == 0 || unsigned.RefundTemplateTxID == (RefundTemplateTxID{}) {
+	if unsigned.RefundTemplateTxID == (RefundTemplateTxID{}) {
 		return nil, invalid("arbitration payment amounts or template ID are invalid")
 	}
 	if !bytes.Equal(unsigned.PoolLockingScript, engine.lockBytes()) {
@@ -288,12 +257,10 @@ func (engine *MultisigPoolEngine) validateArbitrationUnsignedPayment(unsigned *U
 	if isZeroBytes(state.Inputs[0].SourceTXID.CloneBytes()) {
 		return nil, invalid("arbitration payment funding txid must be non-zero")
 	}
-	if state.Outputs[0].LockingScript == nil || state.Outputs[1].LockingScript == nil || state.Outputs[2].LockingScript == nil {
+	if state.Outputs[0].LockingScript == nil || state.Outputs[1].LockingScript == nil {
 		return nil, invalid("arbitration payment output scripts are required")
 	}
-	roleScripts, err := arbitrationRoleScripts(MultisigPoolPublicKeys{
-		BuyerPublicKey: engine.buyer.Compressed(), SellerPublicKey: engine.seller.Compressed(), ArbiterPublicKey: engine.arbiter.Compressed(),
-	})
+	roleScripts, err := settlementScripts(engine.buyer, engine.seller)
 	if err != nil {
 		return nil, err
 	}
@@ -319,8 +286,6 @@ func arbitrationCandidateCommitment(unsigned *UnsignedPayment) []byte {
 	binary.BigEndian.PutUint64(number[:], unsigned.BuyerAmountSatoshis)
 	hash.Write(number[:])
 	binary.BigEndian.PutUint64(number[:], unsigned.SellerAmountSatoshis)
-	hash.Write(number[:])
-	binary.BigEndian.PutUint64(number[:], unsigned.ArbiterAmountSatoshis)
 	hash.Write(number[:])
 	binary.BigEndian.PutUint64(number[:], unsigned.PoolOutputSatoshis)
 	hash.Write(number[:])
@@ -393,23 +358,6 @@ func (engine *MultisigPoolEngine) verifyArbitrationPayment(unsigned *UnsignedPay
 	if err := engine.verifyTransactionSignature(state, role, signature); err != nil {
 		return err
 	}
-	details := unsigned.PoolOutputSatoshis
-	roles := engine.roles()
-	var valid bool
-	switch role {
-	case "seller":
-		valid, err = mp.VerifyArbitratedPoolSellerSignature(state, details, roles, signature)
-	case "arbiter":
-		valid, err = mp.VerifyArbitratedPoolArbiterSignature(state, details, roles, signature)
-	default:
-		return invalid("unsupported arbitration payment role")
-	}
-	if err != nil {
-		return protocol.Wrap(err, "pool.verifyArbitrationPayment", protocol.CodeInvalidSignature, 0, role+"_transaction_signature")
-	}
-	if !valid {
-		return protocol.Errorf("pool.verifyArbitrationPayment", protocol.CodeInvalidSignature, 0, role+"_transaction_signature", "%s transaction signature is invalid", role)
-	}
 	return nil
 }
 
@@ -427,7 +375,7 @@ func (engine *MultisigPoolEngine) MergeArbitratedPoolSellerArbiterSignatures(uns
 	if err != nil {
 		return nil, err
 	}
-	merged, err := mp.MergeArbitratedPoolSellerArbiterSignatures(state, unsigned.PoolOutputSatoshis, engine.roles(), sellerSignature, arbiterSignature)
+	merged, err := engine.mergeSpendSignatures(state, unsigned.PoolOutputSatoshis, "seller", "arbiter", sellerSignature, arbiterSignature)
 	if err != nil {
 		return nil, err
 	}

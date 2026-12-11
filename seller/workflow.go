@@ -546,7 +546,7 @@ func (workflow *workflow) CompleteClose(ctx context.Context, facts protocol.Fact
 		return pool.VerifySignedTransaction(command.Pool.payment.RawTx, opening)
 	}
 	// 退款成熟不禁止双方合作关闭，角色签名、final 结构及金额仍全部验证。
-	if unsigned.SellerAmountSatoshis+unsigned.BuyerAmountSatoshis+unsigned.ArbiterAmountSatoshis > details.PoolOutputSatoshis {
+	if unsigned.SellerAmountSatoshis+unsigned.BuyerAmountSatoshis > details.PoolOutputSatoshis {
 		return nil, protocol.Errorf(op, protocol.CodeInsufficientBalance, 0, "outputs_satoshis", "immediate close outputs exceed the pool capacity")
 	}
 	if err := engine.VerifyBuyerPayment(unsigned, command.BuyerSignature, opening); err != nil {
@@ -734,7 +734,7 @@ func (workflow *workflow) CompleteArbitratedPayment(ctx context.Context, facts p
 	if err := protocol.VerifyWireDocument(keys.ArbiterPublicKey, protocol.WireVersion, 9, localResponse.ArbitrationReceiptCBOR, localResponse.ArbiterArbitrationReceiptSignature); err != nil {
 		return nil, protocol.Wrap(fmt.Errorf("arbitration receipt signature is invalid: %v", err), op, protocol.CodeInvalidSignature, 9, "arbiter_arbitration_receipt_signature")
 	}
-	unsigned, err := pool.BuildArbitrationPaymentFromClaim(claim.PoolOutputSatoshis, claim.PoolOutputLockingScript, claim.RefundTemplateRaw, authorization.PaymentSequence, authorization.SellerAmountAfterSatoshis, receipt.ArbiterAmountSatoshis)
+	unsigned, err := pool.BuildArbitrationPaymentFromClaim(claim.PoolOutputSatoshis, claim.PoolOutputLockingScript, claim.RefundTemplateRaw, authorization.PaymentSequence, authorization.SellerAmountAfterSatoshis)
 	if err != nil {
 		return nil, err
 	}
@@ -763,7 +763,7 @@ func (workflow *workflow) CompleteArbitratedPayment(ctx context.Context, facts p
 	if err != nil {
 		return nil, err
 	}
-	if verified.State() == nil || verified.State().ArbiterAmountSatoshis != receipt.ArbiterAmountSatoshis || verified.State().SellerAmountSatoshis != authorization.SellerAmountAfterSatoshis {
+	if verified.State() == nil || verified.State().SellerAmountSatoshis != authorization.SellerAmountAfterSatoshis {
 		return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 9, "amounts_satoshis", "merged arbitration amounts do not match the receipt and buyer terms")
 	}
 	return verified, nil

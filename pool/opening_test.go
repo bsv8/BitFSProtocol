@@ -49,7 +49,7 @@ func TestRefundTemplateTxIDGoldenValueAndByteOrder(t *testing.T) {
 	}
 	// Golden value: TxID().CloneBytes() of the canonical unsigned RefundTemplateRaw
 	// built by mustRefundExpiryFixture; no display-order reversal applied.
-	const want = "9e81627f5557c355058d437c30b5ed7637a5a83353e5d2e16d9895e6cd759f56"
+	const want = "7b17e8574162abb846e53a3d41ed59492ee69cd5c973ad3cc2e3498882aed301"
 	if got := hex.EncodeToString(computed[:]); got != want {
 		t.Fatalf("DeriveRefundTemplateTxID = %s, want %s", got, want)
 	}

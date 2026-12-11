@@ -166,7 +166,7 @@ func CompleteCloseArtifact(ctx context.Context, facts protocol.Facts, input Comp
 func PrepareArbitration(ctx context.Context, facts protocol.Facts, input PrepareArbitrationInput, signer protocol.Signer) (outbound wire.Artifact, claimID protocol.ArbitrationClaimID, err error)
 
 // CompleteArbitratedPayment 从 exact Kind 8/9 完整验证托管收款路径：独立重建
-// paid candidate、验证回执消息签名与仲裁交易签名，然后补签卖方交易签名并
+// two-output settlement candidate、验证回执消息签名与仲裁交易签名，然后补签卖方交易签名并
 // 合并完整交易。
 func CompleteArbitratedPayment(ctx context.Context, facts protocol.Facts, input CompleteArbitratedPaymentInput, signer protocol.Signer) (rawTransaction []byte, err error)
 ```
@@ -198,9 +198,9 @@ type SellerDeliveryEvidence struct {
 // package arbiter
 
 // PrepareArbitration 对 exact Kind 8 托管请求做离线证据与金额验证但绝不
-// 签名：Claim 结构、买卖双方签名、逐 payload 哈希、按显式正仲裁费独立重建
+// 签名：Claim 结构、买卖双方签名、逐 payload 哈希、独立重建双输出候选
 // candidate。交付截止/退款锁不作为仲裁准入门禁，不需要链高或当前时间。
-func PrepareArbitration(rawKind8 []byte, fee protocol.Satoshis) (prepared *PreparedArbitrationEvidence, err error)
+func PrepareArbitration(rawKind8 []byte) (prepared *PreparedArbitrationEvidence, err error)
 
 // SignPreparedArbitration 从普通证据包重新验证全部证据后才签名：Claim ID、
 // 费用、角色与 candidate 逐项重算比对，
@@ -219,7 +219,7 @@ func BuildUnavailableRetrieval(ctx context.Context, requestID protocol.ContentRe
 // 直接附带经 content_payloads_id 绑定的 verified exact payloads。
 func BuildAvailableRetrieval(ctx context.Context, requestID protocol.ContentRetrievalRequestID, custody *arbitration.VerifiedCustodiedContent, signer protocol.Signer) (outbound wire.Artifact, err error)
 
-// CompleteArbitratedPayment 从签名证据包重建 paid candidate 并合并
+// CompleteArbitratedPayment 从签名证据包重建 two-output settlement candidate 并合并
 // Seller/Arbiter 双签名，返回完整仲裁交易原文。
 func CompleteArbitratedPayment(signed SignedArbitrationEvidence, sellerSignature []byte) (rawTransaction []byte, err error)
 ```
@@ -231,7 +231,7 @@ type PreparedArbitrationEvidence struct {
     RawKind8     []byte                        // exact Kind 8
     CandidateRaw []byte                        // 独立重建的未签名仲裁交易原文
     ArbitrationClaimID protocol.ArbitrationClaimID // SHA-256(exact Claim CBOR)
-    FeeSatoshis  protocol.Satoshis             // 本次仲裁的绝对仲裁费
+
 }
 
 type SignedArbitrationEvidence struct {

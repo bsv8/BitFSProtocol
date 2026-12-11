@@ -31,9 +31,6 @@ const (
 	MaxArbitrationAuthorizationBytes  = 16 * 1024
 	MaxArbitrationClaimBytes          = 64 * 1024
 
-	// maxDeterministicUint64Bytes is the largest canonical CBOR encoding of a
-	// uint64 (8-byte value plus its length head).
-	maxDeterministicUint64Bytes = 9
 	// maxClaimIDBstrBytes is the exact wire width of a 32-byte Claim ID bstr:
 	// the two-byte major-type+length head (0x58 0x20) plus the fixed value.
 	maxClaimIDBstrBytes = 2 + sha256.Size
@@ -42,16 +39,16 @@ const (
 	maxSignatureBstrOverhead = 3
 
 	// MaxArbitrationReceiptBytes is derived from the Receipt child limits:
-	// [claim_id(34), amount(9), transaction_signature(3+256)] plus the array
-	// head = 1 + 34 + 9 + 259 = 303. It is intentionally NOT an independent
+	// [claim_id(34), transaction_signature(3+256)] plus the array
+	// head = 1 + 34 + 259 = 294. It is intentionally NOT an independent
 	// quota; raising it silently or shrinking it below the child limits breaks
 	// interoperability.
-	MaxArbitrationReceiptBytes = 1 + maxClaimIDBstrBytes + maxDeterministicUint64Bytes + maxSignatureBstrOverhead + MaxArbitrationSignatureBytes
+	MaxArbitrationReceiptBytes = 1 + maxClaimIDBstrBytes + maxSignatureBstrOverhead + MaxArbitrationSignatureBytes
 
 	// MaxArbitrationResponseBytes is derived from the four-element response
 	// shape [1, 9, receipt_cbor, receipt_signature]: array head, version,
 	// kind, the receipt wrapped in a uint16-headed bstr, and the receipt
-	// signature = 1 + 1 + 1 + (3 + 303) + (3 + 256) = 568.
+	// signature = 1 + 1 + 1 + (3 + 294) + (3 + 256) = 559.
 	MaxArbitrationResponseBytes = 1 + 1 + 1 + maxSignatureBstrOverhead + MaxArbitrationReceiptBytes + maxSignatureBstrOverhead + MaxArbitrationSignatureBytes
 
 	// maxArbitrationRequestEnvelopeBytes is the exact deterministic-CBOR
@@ -124,17 +121,13 @@ type ArbitrationRequest struct {
 }
 
 // ArbitrationReceipt is the versionless, kindless inner Kind 9 document. It
-// binds the exact Claim ID, the absolute arbiter fee paid by output[2], and
-// the ForkID|All transaction signature over the independently rebuilt
-// candidate. A successful receipt always carries a positive fee.
+// binds the exact Claim ID and the ForkID|All transaction signature over the
+// independently rebuilt two-output settlement.
 type ArbitrationReceipt struct {
 	// ArbitrationClaimID 路由本回执对应的托管记录（SHA-256(exact claim cbor)）；
 	// 必须与验证时重算的 Claim ID 一致。
 	ArbitrationClaimID protocol.ArbitrationClaimID
-	// ArbiterAmountSatoshis 是分配给 output[2] 的冻结绝对仲裁费（单位
-	// satoshi）；成功回执恒为正数。
-	ArbiterAmountSatoshis uint64
-	// ArbiterPaymentTransactionSignature 是仲裁方对独立重建付费 candidate 的
+	// ArbiterPaymentTransactionSignature 是仲裁方对独立重建双输出 candidate 的
 	// ForkID|All 原生交易签名；不能替代回执普通消息签名。
 	ArbiterPaymentTransactionSignature []byte
 }
@@ -146,7 +139,7 @@ type ArbitrationResponse struct {
 	// ArbitrationReceiptCBOR 是 exact 确定性回执子文档字节；wire 不解码重编码。
 	ArbitrationReceiptCBOR []byte
 	// ArbiterArbitrationReceiptSignature 是仲裁方对 WireSignatureInput(1, 9,
-	// arbitration_receipt_cbor) 的统一消息签名，把 Claim ID、费用和交易签名绑定在一起。
+	// arbitration_receipt_cbor) 的统一消息签名，把 Claim ID 和交易签名绑定在一起。
 	ArbiterArbitrationReceiptSignature []byte
 }
 
@@ -168,7 +161,7 @@ func cloneReceipt(receipt *ArbitrationReceipt) *ArbitrationReceipt {
 	if receipt == nil {
 		return nil
 	}
-	return &ArbitrationReceipt{ArbitrationClaimID: receipt.ArbitrationClaimID, ArbiterAmountSatoshis: receipt.ArbiterAmountSatoshis, ArbiterPaymentTransactionSignature: append([]byte(nil), receipt.ArbiterPaymentTransactionSignature...)}
+	return &ArbitrationReceipt{ArbitrationClaimID: receipt.ArbitrationClaimID, ArbiterPaymentTransactionSignature: append([]byte(nil), receipt.ArbiterPaymentTransactionSignature...)}
 }
 
 func cloneResponse(response *ArbitrationResponse) *ArbitrationResponse {

@@ -210,14 +210,11 @@ func ArbitrationClaimID(claimCBOR []byte) (protocol.ArbitrationClaimID, error) {
 }
 
 // ValidateReceipt validates a decoded arbitration receipt: a fixed 32-byte
-// Claim ID, a positive arbiter amount, and a bounded transaction signature.
+// Claim ID and a bounded transaction signature.
 func ValidateReceipt(receipt *ArbitrationReceipt) error {
 	const op = "arbitration.ValidateReceipt"
 	if receipt == nil || len(receipt.ArbitrationClaimID) != sha256.Size {
 		return protocol.Errorf(op, protocol.CodeMalformedWire, 9, "arbitration_claim_id", "must be 32 bytes")
-	}
-	if receipt.ArbiterAmountSatoshis == 0 {
-		return protocol.Errorf(op, protocol.CodeInvalidEvidence, 9, "arbiter_amount_satoshis", "must be positive")
 	}
 	if len(receipt.ArbiterPaymentTransactionSignature) == 0 || len(receipt.ArbiterPaymentTransactionSignature) > MaxArbitrationSignatureBytes {
 		return protocol.Errorf(op, protocol.CodeMalformedWire, 9, "arbiter_payment_transaction_signature", "exceeds %d bytes", MaxArbitrationSignatureBytes)
@@ -231,7 +228,7 @@ func MarshalReceipt(receipt *ArbitrationReceipt) ([]byte, error) {
 	if err := ValidateReceipt(receipt); err != nil {
 		return nil, err
 	}
-	raw, err := arbitrationEnc.Marshal([]any{bstr(receipt.ArbitrationClaimID[:]), receipt.ArbiterAmountSatoshis, bstr(receipt.ArbiterPaymentTransactionSignature)})
+	raw, err := arbitrationEnc.Marshal([]any{bstr(receipt.ArbitrationClaimID[:]), bstr(receipt.ArbiterPaymentTransactionSignature)})
 	if err != nil {
 		return nil, err
 	}
@@ -248,7 +245,7 @@ func UnmarshalReceipt(data []byte) (*ArbitrationReceipt, error) {
 	if err := requireWireSize(data, MaxArbitrationReceiptBytes, "arbitration receipt"); err != nil {
 		return nil, err
 	}
-	values, err := decodeArray(data, 3)
+	values, err := decodeArray(data, 2)
 	if err != nil {
 		return nil, protocol.Wrap(err, op, protocol.CodeMalformedWire, 9, "arbitration_receipt_cbor")
 	}
@@ -256,10 +253,7 @@ func UnmarshalReceipt(data []byte) (*ArbitrationReceipt, error) {
 	if err := arbitrationDec.Unmarshal(values[0], &receipt.ArbitrationClaimID); err != nil {
 		return nil, err
 	}
-	if err := arbitrationDec.Unmarshal(values[1], &receipt.ArbiterAmountSatoshis); err != nil {
-		return nil, err
-	}
-	if err := arbitrationDec.Unmarshal(values[2], &receipt.ArbiterPaymentTransactionSignature); err != nil {
+	if err := arbitrationDec.Unmarshal(values[1], &receipt.ArbiterPaymentTransactionSignature); err != nil {
 		return nil, err
 	}
 	if err := ValidateReceipt(receipt); err != nil {

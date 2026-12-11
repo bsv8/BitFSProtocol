@@ -90,17 +90,16 @@ export interface SellerDeliveryEvidence {
 
 /**
  * 已完整验证但尚未签名的普通仲裁证据包：exact Kind 8、按显式正费用独立
- * 重建的 candidate、Claim ID 与冻结费用。可序列化持久化。
+ * 重建的 candidate及 Claim ID。可序列化持久化。
  */
 export interface PreparedArbitrationEvidence {
   /** 卖方发来的 exact Kind 8 托管请求字节。 */
   rawKind8: Uint8Array
-  /** 从 Claim primitives 按显式费用唯一重建的未签名仲裁交易原文。 */
+  /** 从 Claim primitives 唯一重建的未签名仲裁交易原文。 */
   candidateRaw: Uint8Array
   /** SHA-256(exact arbitration_claim_cbor)，托管记录身份。 */
   arbitrationClaimID: Uint8Array
   /** 本次仲裁的绝对仲裁费（正数，聪）。 */
-  feeSatoshis: bigint
 }
 
 /**

@@ -58,7 +58,6 @@ func TestProtocolDocumentationCurrentTruth(t *testing.T) {
 				"kind-7-payment-update", "kind-8-arbitration-request",
 				"kind-9-arbitration-response", "kind-10-content-retrieval-request",
 				"kind-11-unavailable / kind-11-available",
-				"arbiter-amount-satoshis: uint .gt 0",
 				"nonce = bstr .size 32",
 				"recommended-filename: tstr",
 				"buyer-payment-transaction-signature",
