@@ -165,6 +165,8 @@ type ArbitratedContentInput struct {
 // 按 UnavailableReason 决定新 nonce、等待或终止；Available=true 时 Payloads
 // 为已验证内容字节，落盘由应用负责。两种分支都不产生 Kind 7 或付款状态。
 type ArbitratedContentResult struct {
+	// ContentHashes 与 Payloads 一一对应，供宿主按验收后的内容键暂存。
+	ContentHashes [][]byte
 	// ContentRetrievalRequestID 是本应答对应的 exact Kind 10 请求文档哈希。
 	ContentRetrievalRequestID protocol.ContentRetrievalRequestID
 	// ArbitrationClaimID 是托管记录的仲裁 Claim 身份。
@@ -545,6 +547,7 @@ func VerifyArbitratedContent(ctx context.Context, input ArbitratedContentInput) 
 		ArbitrationClaimID:        result.ArbitrationClaimID,
 		Available:                 result.Available,
 		UnavailableReason:         result.UnavailableReason,
+		ContentHashes:             clonePayloads(result.ContentHashes),
 		Payloads:                  clonePayloads(result.Payloads),
 	}, nil
 }

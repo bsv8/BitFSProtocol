@@ -8,7 +8,6 @@ import {
   expectedBlockSize,
   isMasterSeedError,
   readBlockHash,
-  verifyBlock,
   verifySeed
 } from 'masterseed'
 import { decodeCanonical, encodeCanonical, type CBORValue } from './cbor.js'
@@ -336,9 +335,8 @@ export async function verifyContentPayloads (terms: FileQuoteTerms, contentHashe
     const payload = payloads[index]!
     if (!equalBytes(sha256(payload), hash)) throw invalid(op, `payload[${index}]`, `payload #${index + 1} 与授权内容哈希不一致`)
     if (equalBytes(hash, terms.seedHash)) {
-      try {
-        await verifySeed([payload], Digest.fromBytes(hash))
-      } catch (error) { throw mapMasterSeedError(error, op) }
+      // 上面已核对交付摘要。Seed 是连续的 32 字节块键。
+      if (payload.byteLength % CONTENT_DIGEST_SIZE !== 0) throw invalid(op, 'seed', 'Seed 长度必须是 32 的倍数')
       seedItemIndex = index
     } else {
       requiresBlocks = true
@@ -348,17 +346,22 @@ export async function verifyContentPayloads (terms: FileQuoteTerms, contentHashe
   if (seed != null && seed.byteLength > 0) effectiveSeed = copyBytes(seed)
   else if (seedItemIndex >= 0) effectiveSeed = copyBytes(payloads[seedItemIndex]!)
   if (requiresBlocks && effectiveSeed == null) throw invalid(op, 'seed', '验证块 payload 需要已验证 seed')
+  // 独立传入的 Seed 仍需与签名报价绑定。同批交付的 Seed 只验收一次。
+  if (seed != null && seed.byteLength > 0) {
+    if (seedItemIndex >= 0) {
+      if (!equalBytes(seed, payloads[seedItemIndex]!)) throw invalid(op, 'seed', 'Seed 与本批交付不一致')
+    } else {
+      try {
+        await verifySeed([effectiveSeed!], Digest.fromBytes(terms.seedHash))
+      } catch (error) { throw mapMasterSeedError(error, op) }
+    }
+  }
   if (requiresBlocks) {
-    const seedDigest = Digest.fromBytes(terms.seedHash)
-    try {
-      await verifySeed([effectiveSeed!], seedDigest)
-    } catch (error) { throw mapMasterSeedError(error, op) }
     for (let index = 0; index < contentHashes.length; index++) {
       const hash = contentHashes[index]!
       if (equalBytes(hash, terms.seedHash)) continue
       try {
-        verifyBlock(payloads[index]!, Digest.fromBytes(hash))
-        await findSeedMatches(effectiveSeed!, seedDigest, Digest.fromBytes(hash))
+        await findSeedMatches(effectiveSeed!, Digest.fromBytes(hash))
       } catch (error) { throw mapMasterSeedError(error, op) }
     }
   }
@@ -385,6 +388,20 @@ export async function contentHashesPriceSatoshis (terms: FileQuoteTerms, content
   const op = 'content.ContentHashesPriceSatoshis'
   validateContentHashes(contentHashes, op)
   const items = await classifyContent(op, terms, contentHashes, seed ?? new Uint8Array())
+  return sumContentPrice(terms, items)
+}
+
+/** 一次验收交付并用该清单计价。块归属已经确认，只需区分末项。 */
+export async function verifyDeliveryPrice (terms: FileQuoteTerms, hashes: readonly Uint8Array[], payloads: readonly Uint8Array[], seed?: Uint8Array): Promise<bigint> {
+  const manifest = await verifyContentPayloads(terms, hashes, payloads, seed)
+  const tail = manifest?.subarray(-CONTENT_DIGEST_SIZE)
+  return sumContentPrice(terms, hashes.map(hash => ({
+    isSeed: equalBytes(hash, terms.seedHash),
+    isTail: tail != null && equalBytes(hash, tail)
+  })))
+}
+
+function sumContentPrice (terms: FileQuoteTerms, items: ClassifiedContent[]): bigint {
   let total = 0n
   for (const item of items) {
     let price: bigint
@@ -415,16 +432,15 @@ async function classifyContent (op: string, terms: FileQuoteTerms, contentHashes
     if (seed.byteLength === 0) throw invalid(op, 'seed', '块内容需要已验证 seed')
     let matches: Awaited<ReturnType<typeof findSeedMatches>>
     try {
-      matches = await findSeedMatches(seed, seedDigest, Digest.fromBytes(hash))
+      matches = await findSeedMatches(seed, Digest.fromBytes(hash))
     } catch (error) { throw mapMasterSeedError(error, op, `内容哈希 #${index + 1}`) }
     result.push({ isSeed: false, isTail: matches.isTail })
   }
   return result
 }
 
-async function findSeedMatches (seed: Uint8Array, seedDigest: Digest, blockDigest: Digest): Promise<{ matchCount: bigint, isTail: boolean }> {
+async function findSeedMatches (seed: Uint8Array, blockDigest: Digest): Promise<{ matchCount: bigint, isTail: boolean }> {
   if (seed.byteLength === 0) throw invalid('content.findSeedMatches', 'seed', '块内容需要已验证 seed')
-  await verifySeed([seed], seedDigest)
   if (seed.byteLength % CONTENT_DIGEST_SIZE !== 0) throw invalid('content.findSeedMatches', 'seed', `seed 长度 ${seed.byteLength} 不是 32 的倍数`)
   const randomAccess = { readAt: async (offset: bigint, length: number): Promise<Uint8Array> => seed.slice(Number(offset), Number(offset) + length) }
   const blockCount = BigInt(seed.byteLength / CONTENT_DIGEST_SIZE)

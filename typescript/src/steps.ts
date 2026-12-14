@@ -12,7 +12,7 @@ import {
   sanitizeRecommendedFilename,
   validateFileQuoteTerms,
   validateContentBatch,
-  verifyContentPayloads,
+  verifyDeliveryPrice,
   verifyContentRequestEvidence,
   verifyQuote,
   verifyQuoteEvidence,
@@ -113,6 +113,8 @@ export interface ArbitratedContentResult {
   available: boolean
   /** 仅 available=false 时有意义：0 未收到、1 未就绪、2 托管已丢失。 */
   unavailableReason: 0 | 1 | 2
+  /** 与 payloads 一一对应的已验收内容键，供宿主直接暂存。 */
+  contentHashes: Uint8Array[]
   /** 仅 available=true 时非空：按授权顺序的已验证内容字节。 */
   payloads: Uint8Array[]
 }
@@ -336,8 +338,7 @@ export async function prepareSellerDelivery (facts: Readonly<PureFunctionFacts>,
   if (!equal(bound.publicKey(), opening.sellerPublicKey)) throw new WireError('unauthorized', 0, 'seller_public_key', 'Signer 与开池卖方不一致')
   const preflight = await preflightSellerDelivery(facts, signedQuote, checkpoint, input.requestRaw)
   const payloads = input.contentPayloads.map(copyBytes)
-  const effectiveSeed = await verifyContentPayloads(preflight.quoteTerms, preflight.contentHashes, payloads, input.seed)
-  const price = await contentHashesPriceSatoshis(preflight.quoteTerms, preflight.contentHashes, effectiveSeed)
+  const price = await verifyDeliveryPrice(preflight.quoteTerms, preflight.contentHashes, payloads, input.seed)
   if (price !== preflight.expectedPrice || preflight.authorization.sellerAmountAfterSatoshis !== previous.sellerAmountSatoshis + price) throw new WireError('invalid_evidence', 6, 'seller_amount_after_satoshis', '授权金额或序号与已验证内容价格不一致')
   const outbound = await createContentDelivery(bound, preflight.authorizationID, payloads)
   return {
@@ -651,10 +652,9 @@ export async function verifyBuyerDelivery (facts: Readonly<PureFunctionFacts>, i
   if (!equal(deliveryAuthorizationID, requestID)) throw new WireError('invalid_evidence', 6, 'content_delivery_cbor', '交付未引用给定请求')
   const hashes = decodeValidatedHashes(authorization.contentHashes)
   const payloads = decodeContentPayloads(delivery.contentPayloadsCBOR)
-  const effectiveSeed = await verifyContentPayloads(quoteTerms, hashes, payloads, input.seed)
+  const price = await verifyDeliveryPrice(quoteTerms, hashes, payloads, input.seed)
   if (previous.paymentSequence + 1 !== authorization.paymentSequence || previous.paymentSequence >= FINAL_POOL_SEQUENCE - 1) throw new WireError('state_conflict', 0, 'payment_sequence', '付款序号陈旧')
   if (checkpoint.buyerLocal !== true) await verifyAcceptedPayment(previous, opening)
-  const price = await contentHashesPriceSatoshis(quoteTerms, hashes, effectiveSeed)
   if (previous.sellerAmountSatoshis > MAX_UINT64 - price || authorization.sellerAmountAfterSatoshis !== previous.sellerAmountSatoshis + price) throw new WireError('invalid_evidence', 7, 'seller_amount_after_satoshis', '卖方金额与聚合内容价格不一致')
   await checkPaymentCapacity(opening, previous, authorization.paymentSequence, authorization.sellerAmountAfterSatoshis)
   const unsigned = checkpoint.buyerLocal === true
@@ -796,15 +796,16 @@ export async function verifyBuyerArbitratedContent (input: ArbitratedContentInpu
     arbitrationClaimID: built.claimID,
     available: result.available,
     unavailableReason: result.unavailableReason ?? 0,
+    contentHashes: [],
     payloads: []
   }
   if (!result.available) return outcome
   const hashes = decodeValidatedHashes(authorization.contentHashes)
-  const effectiveSeed = await verifyContentPayloads(quoteTerms, hashes, result.payloads, input.seed)
-  const price = await contentHashesPriceSatoshis(quoteTerms, hashes, effectiveSeed)
+  const price = await verifyDeliveryPrice(quoteTerms, hashes, result.payloads, input.seed)
   if (previous.paymentSequence + 1 !== authorization.paymentSequence || previous.paymentSequence >= FINAL_POOL_SEQUENCE - 1) throw new WireError('state_conflict', 0, 'payment_sequence', '付款序号陈旧')
   if (checkpoint.buyerLocal !== true) await verifyAcceptedPayment(previous, opening)
   if (previous.sellerAmountSatoshis > MAX_UINT64 - price || authorization.sellerAmountAfterSatoshis !== previous.sellerAmountSatoshis + price) throw new WireError('invalid_evidence', 11, 'seller_amount_after_satoshis', '卖方金额与聚合内容价格不一致')
+  outcome.contentHashes = hashes.map(copyBytes)
   outcome.payloads = result.payloads.map(copyBytes)
   return outcome
 }

@@ -597,6 +597,12 @@ func mapMasterSeedError(err error) error {
 // 调用方可用它继续计算聚合价格。ctx 仅用于可取消的大 payload 计算。
 func VerifyContentPayloads(ctx context.Context, quoteTerms *FileQuoteTerms, contentHashes, payloads [][]byte, seed []byte) ([]byte, error) {
 	const op = "content.VerifyContentPayloads"
+	if ctx == nil {
+		return nil, protocol.Errorf(op, protocol.CodeCanceled, 0, "ctx", "a non-nil context is required")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// 导出入口自身 fail-closed：外部直接调用时同样强制协议数组约束
 	//（1..64、32 字节宽度、不重复；payload 非空且不超过一个块长）。
 	if err := validateContentHashes(contentHashes); err != nil {
@@ -628,8 +634,9 @@ func VerifyContentPayloads(ctx context.Context, quoteTerms *FileQuoteTerms, cont
 			return nil, invalidEvidence(op, fmt.Errorf("payload #%d does not match authorized content hash", index+1))
 		}
 		if bytes.Equal(hash, quoteTerms.SeedHash) {
-			if _, err := masterseed.VerifySeed(ctx, bytes.NewReader(payloads[index]), digest); err != nil {
-				return nil, mapMasterSeedError(err)
+			// 上面已核对本次交付的哈希，Seed 只需继续检查清单格式。
+			if len(payloads[index])%masterseed.DigestSize != 0 {
+				return nil, invalidEvidence(op, errors.New("seed length must be a multiple of 32"))
 			}
 			seedItemIndex = index
 		} else {
@@ -643,28 +650,32 @@ func VerifyContentPayloads(ctx context.Context, quoteTerms *FileQuoteTerms, cont
 	if requiresBlocks && len(effectiveSeed) == 0 {
 		return nil, invalidEvidence(op, errors.New("a verified seed is required to validate block payloads"))
 	}
+	if len(seed) > 0 {
+		if seedItemIndex >= 0 {
+			if !bytes.Equal(seed, payloads[seedItemIndex]) {
+				return nil, invalidEvidence(op, errors.New("seed differs from delivered seed"))
+			}
+		} else {
+			seedDigest, err := masterseed.DigestFromBytes(quoteTerms.SeedHash)
+			if err != nil {
+				return nil, mapMasterSeedError(err)
+			}
+			if _, err := masterseed.VerifySeed(ctx, bytes.NewReader(seed), seedDigest); err != nil {
+				return nil, mapMasterSeedError(err)
+			}
+		}
+	}
 	if requiresBlocks {
-		seedDigest, err := masterseed.DigestFromBytes(quoteTerms.SeedHash)
-		if err != nil {
-			return nil, mapMasterSeedError(err)
-		}
-		if _, err := masterseed.VerifySeed(ctx, bytes.NewReader(effectiveSeed), seedDigest); err != nil {
-			return nil, mapMasterSeedError(err)
-		}
 		for index, hash := range contentHashes {
 			if bytes.Equal(hash, quoteTerms.SeedHash) {
 				continue
 			}
-			if _, err := masterseed.VerifyBlock(ctx, payloads[index], digests[index]); err != nil {
-				return nil, mapMasterSeedError(err)
-			}
-			if _, err := findSeedMatches(ctx, effectiveSeed, seedDigest, digests[index]); err != nil {
+			if _, err := findSeedMatches(ctx, effectiveSeed, digests[index]); err != nil {
 				if masterseed.CodeOf(err) != "" {
 					return nil, mapMasterSeedError(err)
 				}
 				return nil, err
 			}
-			_ = hash
 		}
 	}
 	if len(effectiveSeed) == 0 {
@@ -751,7 +762,7 @@ func classifyContentHashes(ctx context.Context, quoteTerms *FileQuoteTerms, cont
 		if err != nil {
 			return nil, mapMasterSeedError(err)
 		}
-		matches, err := findSeedMatches(ctx, seed, seedDigest, digest)
+		matches, err := findSeedMatches(ctx, seed, digest)
 		if err != nil {
 			if masterseed.CodeOf(err) != "" {
 				return nil, fmt.Errorf("content hash #%d: %w", index+1, mapMasterSeedError(err))
@@ -764,15 +775,12 @@ func classifyContentHashes(ctx context.Context, quoteTerms *FileQuoteTerms, cont
 }
 
 // findSeedMatches locates one block hash in the verified seed without using
-// any declared length. It verifies the seed hash, scans every digest position,
+// any declared length. It scans every digest position
 // and reports membership plus whether the last position matches.
-func findSeedMatches(ctx context.Context, seed []byte, seedDigest, blockDigest masterseed.Digest) (seedMatches, error) {
+func findSeedMatches(ctx context.Context, seed []byte, blockDigest masterseed.Digest) (seedMatches, error) {
 	var result seedMatches
 	if len(seed) == 0 {
 		return result, invalidEvidence("content.findSeedMatches", errors.New("the verified seed is required for block content"))
-	}
-	if _, err := masterseed.VerifySeed(ctx, bytes.NewReader(seed), seedDigest); err != nil {
-		return result, mapMasterSeedError(err)
 	}
 	if uint64(len(seed))%uint64(masterseed.DigestSize) != 0 {
 		return result, mapMasterSeedError(fmt.Errorf("seed size %d is not a multiple of %d", len(seed), masterseed.DigestSize))
@@ -816,7 +824,10 @@ func findBlockMatches(ctx context.Context, quoteTerms *FileQuoteTerms, blockHash
 	if err != nil {
 		return result, mapMasterSeedError(err)
 	}
-	result, err = findSeedMatches(ctx, seed, seedDigest, digest)
+	if _, err := masterseed.VerifySeed(ctx, bytes.NewReader(seed), seedDigest); err != nil {
+		return result, mapMasterSeedError(err)
+	}
+	result, err = findSeedMatches(ctx, seed, digest)
 	if err != nil {
 		if masterseed.CodeOf(err) != "" {
 			return result, mapMasterSeedError(err)

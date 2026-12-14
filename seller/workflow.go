@@ -363,13 +363,9 @@ func (workflow *workflow) DeliverContent(ctx context.Context, facts protocol.Fac
 		payloads[index] = append([]byte(nil), command.ContentPayloads[index]...)
 	}
 	seed := append([]byte(nil), command.Seed...)
-	effectiveSeed, err := content.VerifyContentPayloads(ctx, preflight.quoteTerms, preflight.contentHashes, payloads, seed)
+	price, err := content.VerifyDeliveryPrice(ctx, preflight.quoteTerms, preflight.contentHashes, payloads, seed)
 	if err != nil {
 		return nil, err
-	}
-	price, err := content.ContentHashesPriceSatoshis(ctx, preflight.quoteTerms, preflight.contentHashes, effectiveSeed)
-	if err != nil {
-		return nil, fmt.Errorf("calculate aggregate content price: %w", err)
 	}
 	if price != preflight.expectedPrice || preflight.authorization.SellerAmountAfterSatoshis != previous.SellerAmountSatoshis+price {
 		return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 6, "seller_amount_after_satoshis", "authorization amount or sequence does not match verified content price")

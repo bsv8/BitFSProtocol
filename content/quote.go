@@ -390,6 +390,25 @@ func ContentHashesPriceSatoshis(ctx context.Context, terms *FileQuoteTerms, cont
 	if err != nil {
 		return 0, err
 	}
+	return sumContentPrice(terms, items)
+}
+
+// VerifyDeliveryPrice 一次验收交付并用同一份清单计价。块归属已经确认，只需区分末项。
+func VerifyDeliveryPrice(ctx context.Context, terms *FileQuoteTerms, hashes, payloads [][]byte, seed []byte) (uint64, error) {
+	manifest, err := VerifyContentPayloads(ctx, terms, hashes, payloads, seed)
+	if err != nil {
+		return 0, err
+	}
+	items := make([]classifiedContent, len(hashes))
+	for i, hash := range hashes {
+		items[i].IsSeed = bytes.Equal(hash, terms.SeedHash)
+		items[i].IsTail = !items[i].IsSeed && bytes.HasSuffix(manifest, hash)
+	}
+	return sumContentPrice(terms, items)
+}
+
+func sumContentPrice(terms *FileQuoteTerms, items []classifiedContent) (uint64, error) {
+	const op = "content.ContentHashesPriceSatoshis"
 	total := uint64(0)
 	for _, item := range items {
 		price := terms.SeedPriceSatoshis

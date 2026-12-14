@@ -407,7 +407,7 @@ func (workflow *workflow) VerifyDeliveryAndPreparePayment(ctx context.Context, f
 		return nil, err
 	}
 	seed := append([]byte(nil), command.Seed...)
-	effectiveSeed, err := content.VerifyContentPayloads(ctx, quoteTerms, contentHashes, payloads, seed)
+	price, err := content.VerifyDeliveryPrice(ctx, quoteTerms, contentHashes, payloads, seed)
 	if err != nil {
 		return nil, err
 	}
@@ -421,10 +421,6 @@ func (workflow *workflow) VerifyDeliveryAndPreparePayment(ctx context.Context, f
 	}
 	if previous.PaymentSequence >= ^uint32(0)-1 {
 		return nil, staleSequenceErr(op)
-	}
-	price, err := content.ContentHashesPriceSatoshis(ctx, quoteTerms, contentHashes, effectiveSeed)
-	if err != nil {
-		return nil, err
 	}
 	if previous.SellerAmountSatoshis > ^uint64(0)-price || requestTerms.SellerAmountAfterSatoshis != previous.SellerAmountSatoshis+price {
 		return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 7, "seller_amount_after_satoshis", "seller amount does not match aggregate content price")
@@ -707,11 +703,7 @@ func (workflow *workflow) VerifyArbitratedContent(ctx context.Context, command a
 	if err != nil {
 		return nil, err
 	}
-	effectiveSeed, err := content.VerifyContentPayloads(ctx, quoteTerms, contentHashes, result.Payloads, append([]byte(nil), command.Seed...))
-	if err != nil {
-		return nil, err
-	}
-	price, err := content.ContentHashesPriceSatoshis(ctx, quoteTerms, contentHashes, effectiveSeed)
+	price, err := content.VerifyDeliveryPrice(ctx, quoteTerms, contentHashes, result.Payloads, append([]byte(nil), command.Seed...))
 	if err != nil {
 		return nil, err
 	}
@@ -727,6 +719,7 @@ func (workflow *workflow) VerifyArbitratedContent(ctx context.Context, command a
 	if previous.SellerAmountSatoshis > ^uint64(0)-price || requestTerms.SellerAmountAfterSatoshis != previous.SellerAmountSatoshis+price {
 		return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 11, "seller_amount_after_satoshis", "seller amount does not match aggregate content price")
 	}
+	outcome.ContentHashes = clonePayloads(contentHashes)
 	outcome.Payloads = clonePayloads(result.Payloads)
 	return outcome, nil
 }
