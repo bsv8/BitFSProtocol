@@ -458,20 +458,17 @@ async function findSeedMatches (seed: Uint8Array, blockDigest: Digest): Promise<
   return { matchCount, isTail }
 }
 
-/** 卖方侧单块费用公式；完整块原价，尾块按长度向上取整并让利10%。买方直接采用报价尾价，不调用本函数。 */
+/** 卖方侧单块费用公式；完整块原价，尾块按实际长度比例向上取整到聪。买方直接采用报价尾价，不调用本函数。 */
 export function blockPriceSatoshis (fullBlockPriceSatoshis: bigint, blockSize: bigint): bigint {
   if (blockSize === 0n || blockSize > CONTENT_BLOCK_SIZE) throw invalid('content.blockPriceSatoshis', 'block_size', `块长度 ${blockSize} 无效`)
   if (blockSize === CONTENT_BLOCK_SIZE) return fullBlockPriceSatoshis
   if (fullBlockPriceSatoshis === 0n) return 0n
-  const numerator = fullBlockPriceSatoshis * blockSize * 90n
-  const denominator = CONTENT_BLOCK_SIZE * 100n
-  let price = (numerator + denominator - 1n) / denominator
-  if (price === 0n) price = 1n
+  const price = (fullBlockPriceSatoshis * blockSize + CONTENT_BLOCK_SIZE - 1n) / CONTENT_BLOCK_SIZE
   if (price > MAX_UINT64) throw new WireError('insufficient_balance', 0, 'aggregate_price_satoshis', '内容价格溢出 uint64')
   return price
 }
 
-/** 卖方按本地文件计算报价尾价（公式不变）；空文件与整块尾按完整块价报价。买方永不调用。 */
+/** 卖方按本地文件计算报价尾价；空文件与整块尾按完整块价报价。买方永不调用。 */
 export function sellerTailPriceSatoshis (fullBlockPriceSatoshis: bigint, fileSizeBytes: bigint): bigint {
   const blockCount = blockCountForSourceSize(fileSizeBytes)
   if (blockCount === 0n) return fullBlockPriceSatoshis

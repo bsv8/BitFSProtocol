@@ -623,7 +623,7 @@ func TestRequestContentPricesBatchAndEnforcesDeadlinesAndBalance(t *testing.T) {
 		t.Fatal("authorization does not bind quote and pool")
 	}
 
-	// 块批次定价与聚合函数一致（尾块按比例 + 10% 让利）。
+	// 块批次定价与聚合函数一致（尾块按比例向上取整）。
 	blockHash := masterseed.Sum256(f.FileBytes).Bytes()
 	blockBatch, err := f.Buyer.RequestContent(ctx, testFacts(testBaseTime), RequestContentCommand{
 		Quote:            quote,

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"errors"
 	"fmt"
 	"math/big"
 	"path"
@@ -426,12 +425,8 @@ func sumContentPrice(terms *FileQuoteTerms, items []classifiedContent) (uint64, 
 	return total, nil
 }
 
-// BlockPriceSatoshis prices one seller-side block by its local expected length
-// using big integers so malformed uint64 prices cannot overflow into a lower
-// amount. A tail block (blockSize < 256 KiB) receives the protocol's 10%
-// seller concession. Only the seller uses this formula to compute the quoted
-// TailPriceSatoshis from its own file; buyers and verifiers use the quoted
-// tail price directly and never derive it from the quoted file size.
+// BlockPriceSatoshis 按实际字节数占 256 KiB 的比例计价，向上取整到聪。
+// 仅卖方计算报价，买方和验证方直接使用签名尾价。
 func BlockPriceSatoshis(fullBlockPriceSatoshis, blockSize uint64) (uint64, error) {
 	if blockSize == 0 || blockSize > BlockSize {
 		return 0, fmt.Errorf("invalid block expected size %d", blockSize)
@@ -442,26 +437,15 @@ func BlockPriceSatoshis(fullBlockPriceSatoshis, blockSize uint64) (uint64, error
 	if fullBlockPriceSatoshis == 0 {
 		return 0, nil
 	}
-	numerator := new(big.Int).SetUint64(fullBlockPriceSatoshis)
-	numerator.Mul(numerator, new(big.Int).SetUint64(blockSize))
-	numerator.Mul(numerator, big.NewInt(90))
-	denominator := new(big.Int).SetUint64(BlockSize)
-	denominator.Mul(denominator, big.NewInt(100))
-	price := new(big.Int).Add(numerator, new(big.Int).Sub(denominator, big.NewInt(1)))
-	price.Quo(price, denominator)
-	if price.Sign() == 0 {
-		price.SetUint64(1)
-	}
-	if !price.IsUint64() {
-		return 0, errors.New("content price overflows uint64")
-	}
+	// 使用大整数避免整块价乘块长度时溢出。块长度不超过整块，结果不超过整块价。
+	price := new(big.Int).SetUint64(fullBlockPriceSatoshis)
+	price.Mul(price, new(big.Int).SetUint64(blockSize))
+	price.Add(price, new(big.Int).SetUint64(BlockSize-1))
+	price.Quo(price, new(big.Int).SetUint64(BlockSize))
 	return price.Uint64(), nil
 }
 
-// SellerTailPriceSatoshis computes the quoted tail price from the seller's own
-// local file size using the unchanged BlockPriceSatoshis formula. Empty files
-// and full-size tails quote the full block price; the value is advisory output
-// only and never re-derived by buyers.
+// SellerTailPriceSatoshis 按卖方本地文件长度计算签名尾价。空文件和整块尾沿用整块价。
 func SellerTailPriceSatoshis(fullBlockPriceSatoshis, fileSizeBytes uint64) (uint64, error) {
 	blockCount := masterseed.BlockCountForSourceSize(fileSizeBytes)
 	if blockCount == 0 {

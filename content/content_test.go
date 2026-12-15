@@ -475,7 +475,7 @@ func TestContentHashesPriceSatAggregation(t *testing.T) {
 		t.Fatalf("mixed batch price = %d, %v", price, err)
 	}
 	tailBatch := [][]byte{masterseed.Sum256(tailBlock).Bytes()}
-	expectedTail := tailPriceSat(1000, 10)
+	expectedTail := uint64(1) // ceil(1000 × 10 / 262144)
 	price, err = ContentHashesPriceSatoshis(context.Background(), terms, tailBatch, seed)
 	if err != nil || price != expectedTail {
 		t.Fatalf("tail price = %d, want %d, %v", price, expectedTail, err)
@@ -512,17 +512,6 @@ func TestContentHashesPriceSatAggregation(t *testing.T) {
 	if !strings.Contains(err.Error(), "aggregate content price overflows uint64") {
 		t.Fatalf("overflow error came from an earlier check, not the accumulation: %v", err)
 	}
-}
-
-func tailPriceSat(fullPrice uint64, size uint64) uint64 {
-	if fullPrice == 0 {
-		return 0
-	}
-	value := fullPrice * size * 90 / (masterseed.BlockSize * 100)
-	if value == 0 {
-		return 1
-	}
-	return value
 }
 
 // 导出批量入口自身 fail-closed：重复哈希等非协议输入即使语义上可分类也必须拒绝。

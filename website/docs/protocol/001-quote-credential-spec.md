@@ -88,9 +88,8 @@ constitutes the evidence package.
 ## Tail block
 
 Quotes carry an explicit `tail_price_satoshis` for the manifest's last hash,
-computed by the seller from its own file with the unchanged proportional
-formula (10% seller concession; full-size and empty tails quote the full block
-price). Buyers and verifiers MUST use the quoted tail price directly for the
+computed by the seller from its own file as `ceil(full_block_price_satoshis × tail_bytes / 262144)`.
+Empty files and full-size tails use the full block price. Buyers and verifiers MUST use the quoted tail price directly for the
 last seed position and MUST NOT re-derive it from `file_size_bytes`. A hash
 matching the last position (including duplicates elsewhere) is charged once at
 the tail price; all other listed blocks use `full_block_price_satoshis`.
