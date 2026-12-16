@@ -115,9 +115,56 @@ export function encodePaymentAuthorization (authorization: Readonly<PaymentAutho
 
 export function paymentAuthorizationID (authorizationCBOR: Uint8Array): Uint8Array { return sha256(authorizationCBOR) }
 
-/** 创建买方签署的 Kind 5 ContentRequest。 */
-export async function createContentRequest (signer: Signer, authorization: Readonly<PaymentAuthorization>, signal?: AbortSignal): Promise<Artifact> {
-  const document = encodePaymentAuthorization(authorization)
+/**
+ * 统一内容请求的可选付款授权字段：仅存在当本批应付金额大于零时。
+ * 缺省编码为空字节串，不得以全零池 ID、零序号或零金额占位。
+ */
+export interface PaymentAuthorizationFields {
+  /** 费用池退款模板交易 ID，32 字节且禁止全零。 */
+  refundTemplateTxID: Uint8Array
+  /** 目标累计付款序号，范围 1..4294967294。 */
+  paymentSequence: number
+  /** 本次授权后的卖方累计金额，单位 satoshi。 */
+  sellerAmountAfterSatoshis: bigint
+}
+
+/**
+ * 统一内容请求（Kind 5 子文档，四元规范编码）：
+ * [fileQuoteTermsID, contentHashesCBOR, deliveryDeadlineUnixSeconds, paymentAuthorizationCBOR]
+ * 其中 paymentAuthorizationCBOR 缺省时为空字节串，存在时为
+ * [refundTemplateTxID, paymentSequence, sellerAmountAfterSatoshis] 的规范编码。
+ * 旧六元付款授权布局仅用于历史证据恢复（见 content.decodeContentRequest）。
+ */
+export interface ContentRequest {
+  /** SHA-256(exact file_quote_terms_cbor)。 */
+  fileQuoteTermsID: Uint8Array
+  /** 有序且不重复的内容 SHA-256 数组。 */
+  contentHashes: readonly Uint8Array[]
+  /** 交付截止时间，UTC Unix 秒。 */
+  deliveryDeadlineUnixSeconds: bigint
+  /** 本批金额大于零时的付款授权；金额为零时必须缺省。 */
+  paymentAuthorization?: PaymentAuthorizationFields
+}
+
+export function encodeContentRequest (request: Readonly<ContentRequest>): Uint8Array {
+  const authorization = request.paymentAuthorization
+    ? encodeCanonical([
+        copy(request.paymentAuthorization.refundTemplateTxID), BigInt(request.paymentAuthorization.paymentSequence),
+        request.paymentAuthorization.sellerAmountAfterSatoshis
+      ])
+    : new Uint8Array(0)
+  return encodeCanonical([
+    copy(request.fileQuoteTermsID), encodeContentHashes(request.contentHashes),
+    request.deliveryDeadlineUnixSeconds, authorization
+  ])
+}
+
+/** 统一内容请求 ID：完整规范请求主体的 SHA-256（Kind 6/7 绑定此 ID）。 */
+export function contentRequestID (contentRequestCBOR: Uint8Array): Uint8Array { return sha256(contentRequestCBOR) }
+
+/** 创建买方签署的统一 Kind 5 ContentRequest。 */
+export async function createContentRequest (signer: Signer, request: Readonly<ContentRequest>, signal?: AbortSignal): Promise<Artifact> {
+  const document = encodeContentRequest(request)
   const signature = await signWireDocument(signer, 5, document, signal)
   return artifact([1n, 5n, document, signature])
 }

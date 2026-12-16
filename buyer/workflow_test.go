@@ -611,15 +611,16 @@ func TestRequestContentPricesBatchAndEnforcesDeadlinesAndBalance(t *testing.T) {
 	if !strings.HasPrefix(request.AuthorizationID.String(), "pa_") {
 		t.Fatalf("typed id prefix missing: %s", request.AuthorizationID.String())
 	}
-	terms, err := content.DecodePaymentAuthorization(signedRequest.PaymentAuthorizationCBOR)
+	terms, err := content.DecodeUnifiedContentRequest(signedRequest.PaymentAuthorizationCBOR)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if terms.SellerAmountAfterSatoshis != 100 || terms.PaymentSequence != 3 || int64(terms.DeliveryDeadlineUnixSeconds) != int64(f.DeliveryDeadline) {
+	authFields := terms.PaymentAuthorization
+	if authFields == nil || authFields.SellerAmountAfterSatoshis != 100 || authFields.PaymentSequence != 3 || int64(terms.DeliveryDeadlineUnixSeconds) != int64(f.DeliveryDeadline) {
 		t.Fatalf("authorization terms mismatch: %+v", terms)
 	}
 	poolID := p.buyerPool.RefundTemplateTxID()
-	if terms.FileQuoteTermsID != quote.ID() || !bytes.Equal(terms.RefundTemplateTxID, poolID[:]) {
+	if terms.FileQuoteTermsID != quote.ID() || !bytes.Equal(authFields.RefundTemplateTxID, poolID[:]) {
 		t.Fatal("authorization does not bind quote and pool")
 	}
 
@@ -640,7 +641,7 @@ func TestRequestContentPricesBatchAndEnforcesDeadlinesAndBalance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	blockTerms, err := content.DecodePaymentAuthorization(blockRequest.PaymentAuthorizationCBOR)
+	blockTerms, err := content.DecodeUnifiedContentRequest(blockRequest.PaymentAuthorizationCBOR)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -648,8 +649,8 @@ func TestRequestContentPricesBatchAndEnforcesDeadlinesAndBalance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if blockTerms.SellerAmountAfterSatoshis != expectedBlockPrice {
-		t.Fatalf("block batch amount %d != aggregate price %d", blockTerms.SellerAmountAfterSatoshis, expectedBlockPrice)
+	if blockTerms.PaymentAuthorization == nil || blockTerms.PaymentAuthorization.SellerAmountAfterSatoshis != expectedBlockPrice {
+		t.Fatalf("block batch amount %d != aggregate price %d", blockTerms.PaymentAuthorization.SellerAmountAfterSatoshis, expectedBlockPrice)
 	}
 
 	// 截止不晚于 now → expired。
@@ -753,7 +754,7 @@ func TestVerifyDeliveryAndPreparePaymentProducesMinimalCredential(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	authTerms, err := content.DecodePaymentAuthorization(authRequest.PaymentAuthorizationCBOR)
+	authTerms, err := content.DecodeUnifiedContentRequest(authRequest.PaymentAuthorizationCBOR)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -763,7 +764,7 @@ func TestVerifyDeliveryAndPreparePaymentProducesMinimalCredential(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	rebuilt, err := engine.BuildPaymentUpdate(pool.PaymentUpdateInput{Opening: opening, Previous: previous, PaymentSequence: authTerms.PaymentSequence, SellerAmountAfterSatoshis: authTerms.SellerAmountAfterSatoshis})
+	rebuilt, err := engine.BuildPaymentUpdate(pool.PaymentUpdateInput{Opening: opening, Previous: previous, PaymentSequence: authTerms.PaymentAuthorization.PaymentSequence, SellerAmountAfterSatoshis: authTerms.PaymentAuthorization.SellerAmountAfterSatoshis})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -773,7 +774,7 @@ func TestVerifyDeliveryAndPreparePaymentProducesMinimalCredential(t *testing.T) 
 	if err := engine.VerifyBuyerPayment(rebuilt, update.BuyerPaymentTransactionSignature, opening); err != nil {
 		t.Fatalf("buyer credential does not verify over the rebuilt transaction: %v", err)
 	}
-	rebuiltAgain, err := engine.BuildPaymentUpdate(pool.PaymentUpdateInput{Opening: opening, Previous: previous, PaymentSequence: authTerms.PaymentSequence, SellerAmountAfterSatoshis: authTerms.SellerAmountAfterSatoshis})
+	rebuiltAgain, err := engine.BuildPaymentUpdate(pool.PaymentUpdateInput{Opening: opening, Previous: previous, PaymentSequence: authTerms.PaymentAuthorization.PaymentSequence, SellerAmountAfterSatoshis: authTerms.PaymentAuthorization.SellerAmountAfterSatoshis})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -88,8 +88,9 @@ type PrepareOpeningInput struct {
 type RequestContentInput struct {
 	// QuoteRaw 是本池对应的 exact Kind 1 报价字节。
 	QuoteRaw []byte
-	// Pool 是当前池普通证据包（初始状态可省略 LatestPaymentRawTx）。
-	Pool BuyerPoolEvidence
+	// Pool 是当前池普通证据包（初始状态可省略 LatestPaymentRawTx）；仅本批
+	// 金额大于零时必需，零额批次可缺省且不参与报文。
+	Pool *BuyerPoolEvidence
 	// ContentHashes 是有序不重复的内容哈希批次（1..64）；等于 SeedHash 即购 seed。
 	ContentHashes [][]byte
 	// DeliveryDeadline 是交付截止时间（UTC Unix 秒）；必须晚于 Facts.Now 且
@@ -103,8 +104,8 @@ type RequestContentInput struct {
 type VerifyDeliveryInput struct {
 	// Authorization 是本批次的已签授权证据包（exact Kind 1 + exact Kind 5）。
 	Authorization BuyerAuthorizationEvidence
-	// Pool 是当前池普通证据包。
-	Pool BuyerPoolEvidence
+	// Pool 是当前池普通证据包；仅本批带付款授权时必需。
+	Pool *BuyerPoolEvidence
 	// DeliveryRaw 是对端发来的 exact Kind 6 bytes。
 	DeliveryRaw []byte
 	// Seed 在批次包含任何块时提供已验证 seed 原文；纯 seed 批次可空。
@@ -305,9 +306,12 @@ func PrepareContentRequest(ctx context.Context, facts protocol.Facts, input Requ
 	if err != nil {
 		return wire.Artifact{}, BuyerAuthorizationEvidence{}, err
 	}
-	checkpoint, err := internalPoolCheckpoint(input.Pool)
-	if err != nil {
-		return wire.Artifact{}, BuyerAuthorizationEvidence{}, err
+	var checkpoint *poolCheckpoint
+	if input.Pool != nil {
+		checkpoint, err = internalPoolCheckpoint(*input.Pool)
+		if err != nil {
+			return wire.Artifact{}, BuyerAuthorizationEvidence{}, err
+		}
 	}
 	hashes := clonePayloads(input.ContentHashes)
 	result, err := workflow.RequestContent(ctx, facts, requestContentCommand{
@@ -337,9 +341,12 @@ func VerifyDelivery(ctx context.Context, facts protocol.Facts, input VerifyDeliv
 	if err != nil {
 		return nil, wire.Artifact{}, err
 	}
-	checkpoint, err := internalPoolCheckpoint(input.Pool)
-	if err != nil {
-		return nil, wire.Artifact{}, err
+	var checkpoint *poolCheckpoint
+	if input.Pool != nil {
+		checkpoint, err = internalPoolCheckpoint(*input.Pool)
+		if err != nil {
+			return nil, wire.Artifact{}, err
+		}
 	}
 	authorization, err := internalAuthorizationCheckpoint(input.Authorization.RawKind5)
 	if err != nil {
@@ -356,6 +363,104 @@ func VerifyDelivery(ctx context.Context, facts protocol.Facts, input VerifyDeliv
 		return nil, wire.Artifact{}, err
 	}
 	return result.Payloads, result.Outbound, nil
+}
+
+// VerifiedContentDelivery 是统一验货结果（不签名）：金额与付款责任由协议
+// 按报价与实际清单独立判定，调用方不得自行指定。
+type VerifiedContentDelivery struct {
+	// Payloads 是按请求顺序排列的已验证 payload 副本。
+	Payloads [][]byte
+	// ContentRequestID 是统一请求查找 ID（完整请求主体哈希）。
+	ContentRequestID protocol.PaymentAuthorizationID
+	// AmountSatoshis 是本批实际应付金额（协议按签名报价独立计算）。
+	AmountSatoshis uint64
+	// PaymentRequired 表示本批是否产生付款责任。
+	PaymentRequired bool
+}
+
+// VerifyContentDelivery 统一验收 exact Kind 6（不产生签名）：校验原请求、
+// 卖方签名、载荷数量/顺序/逐项哈希、Seed 归属与批次金额。调用方应在可靠
+// 保存验货结果后，仅当 PaymentRequired 时调用 PrepareDeliveryPayment。
+func VerifyContentDelivery(ctx context.Context, facts protocol.Facts, input VerifyDeliveryInput, signer protocol.Signer) (VerifiedContentDelivery, error) {
+	bitfsdebug.Log("BitFSProtocol", "buyer.delivery.verifyContent", func() any { return map[string]any{"facts": facts, "deliveryBytes": len(input.DeliveryRaw)} })
+	workflow, err := newWorkflow(signer)
+	if err != nil {
+		return VerifiedContentDelivery{}, err
+	}
+	verifiedQuote, err := verifyQuoteForWorkflow(input.Authorization.RawKind1, facts, workflow.publicKey[:])
+	if err != nil {
+		return VerifiedContentDelivery{}, err
+	}
+	var checkpoint *poolCheckpoint
+	if input.Pool != nil {
+		checkpoint, err = internalPoolCheckpoint(*input.Pool)
+		if err != nil {
+			return VerifiedContentDelivery{}, err
+		}
+	}
+	authorization, err := internalAuthorizationCheckpoint(input.Authorization.RawKind5)
+	if err != nil {
+		return VerifiedContentDelivery{}, err
+	}
+	verified, err := workflow.VerifyContent(ctx, facts, verifyContentCommand{
+		Quote:       verifiedQuote,
+		Pool:        checkpoint,
+		Request:     authorization,
+		DeliveryRaw: bytes.Clone(input.DeliveryRaw),
+		Seed:        bytes.Clone(input.Seed),
+	})
+	if err != nil {
+		return VerifiedContentDelivery{}, err
+	}
+	return VerifiedContentDelivery{
+		Payloads:         clonePayloads(verified.Payloads),
+		ContentRequestID: verified.RequestID,
+		AmountSatoshis:   verified.AmountSatoshis,
+		PaymentRequired:  verified.PaymentRequired,
+	}, nil
+}
+
+// PrepareDeliveryPaymentInput 携带为已验货交付生成 Kind 7 所需的证据。
+type PrepareDeliveryPaymentInput struct {
+	// Authorization 是本批次已签授权证据包（exact Kind 1 + exact Kind 5）。
+	Authorization BuyerAuthorizationEvidence
+	// Pool 是当前池普通证据包；付款必需。
+	Pool *BuyerPoolEvidence
+	// Verified 是已持久化的统一验货结果，必须来自 VerifyContentDelivery。
+	Verified VerifiedContentDelivery
+}
+
+// PrepareDeliveryPayment 为已验货且带付款责任的交付生成 exact Kind 7（最小付款凭证）。
+func PrepareDeliveryPayment(ctx context.Context, facts protocol.Facts, input PrepareDeliveryPaymentInput, signer protocol.Signer) (wire.Artifact, error) {
+	workflow, err := newWorkflow(signer)
+	if err != nil {
+		return wire.Artifact{}, err
+	}
+	if input.Pool == nil {
+		return wire.Artifact{}, protocol.Errorf("buyer.PrepareDeliveryPayment", protocol.CodeStateConflict, 7, "payment_authorization", "payment requires pool evidence")
+	}
+	checkpoint, err := internalPoolCheckpoint(*input.Pool)
+	if err != nil {
+		return wire.Artifact{}, err
+	}
+	authorization, err := internalAuthorizationCheckpoint(input.Authorization.RawKind5)
+	if err != nil {
+		return wire.Artifact{}, err
+	}
+	result, err := workflow.PrepareDeliveryPayment(ctx, facts, preparePaymentCommand{
+		Pool:    checkpoint,
+		Request: authorization,
+		Verified: &verifiedContentResult{
+			Payloads:        clonePayloads(input.Verified.Payloads),
+			RequestID:       input.Verified.ContentRequestID,
+			AmountSatoshis:  input.Verified.AmountSatoshis,
+			PaymentRequired: input.Verified.PaymentRequired,
+		},
+	})
+	if err != nil {
+		return wire.Artifact{}, err
+	}
+	return result.Outbound, nil
 }
 
 // PrepareClose 从调用方选定的基准池状态与目标金额构造未签名关闭 candidate 和

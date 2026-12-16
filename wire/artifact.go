@@ -69,7 +69,7 @@ func parseHeaderKind(raw []byte) (Kind, error) {
 	if version != protocol.WireVersion {
 		return 0, protocol.Errorf("wire.Parse", protocol.CodeUnsupportedVersion, uint16(kindValue), "wire_version", "unsupported wire version %d", version)
 	}
-	if kindValue == 0 || kindValue > 13 {
+	if kindValue == 0 || kindValue > 15 {
 		return 0, protocol.Errorf("wire.Parse", protocol.CodeUnsupportedKind, uint16(kindValue), "wire_kind", "unsupported wire kind %d", kindValue)
 	}
 	return Kind(kindValue), nil

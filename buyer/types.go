@@ -215,6 +215,35 @@ type verifyDeliveryCommand struct {
 	Seed []byte
 }
 
+// verifyContentCommand 携带统一验货所需的全部证据（不签名）。
+type verifyContentCommand struct {
+	// Quote 是已验证报价。
+	Quote *content.VerifiedQuote
+	// Pool 是当前池 checkpoint；仅请求带付款授权时必需。
+	Pool *poolCheckpoint
+	// Request 是本批次的授权 checkpoint（RequestContent 返回并持久化者）。
+	Request *authorizationCheckpoint
+	// DeliveryRaw 是对端发来的 exact Kind 6 bytes。
+	DeliveryRaw []byte
+	// Seed 在批次包含任何块时提供已验证 seed 原文；纯 seed 批次可空。
+	Seed []byte
+}
+
+// verifiedContentResult 是统一验货结果：金额与付款责任由协议独立判定。
+type verifiedContentResult struct {
+	Payloads        [][]byte
+	RequestID       protocol.PaymentAuthorizationID
+	AmountSatoshis  uint64
+	PaymentRequired bool
+}
+
+// preparePaymentCommand 携带为已验货交付生成 Kind 7 所需的池与请求上下文。
+type preparePaymentCommand struct {
+	Pool     *poolCheckpoint
+	Request  *authorizationCheckpoint
+	Verified *verifiedContentResult
+}
+
 // paymentPreparationResult 是 VerifyDeliveryAndPreparePayment 的统一 Result：
 // Payloads 落盘由应用负责；Outbound 是待发送 exact Kind 7（发送前必须先
 // 持久化 payloads 与本 Result 的全部字段）；NextCandidate 是重建出的目标

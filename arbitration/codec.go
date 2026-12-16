@@ -42,7 +42,7 @@ func ValidateClaim(claim *ArbitrationClaim) error {
 	if len(claim.BuyerPaymentAuthorizationSignature) > MaxArbitrationSignatureBytes {
 		return protocol.Errorf(op, protocol.CodeMalformedWire, 8, "buyer_payment_authorization_signature", "exceeds %d bytes", MaxArbitrationSignatureBytes)
 	}
-	authorization, err := content.DecodePaymentAuthorization(claim.PaymentAuthorizationCBOR)
+	authorization, err := content.DecodeNormalizedPaymentAuthorization(claim.PaymentAuthorizationCBOR)
 	if err != nil {
 		return err
 	}

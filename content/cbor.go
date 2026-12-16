@@ -39,6 +39,15 @@ func decodeArray(data []byte, length int) ([]cbor.RawMessage, error) {
 
 func decode(raw cbor.RawMessage, target any) error { return strictDec.Unmarshal(raw, target) }
 
+// decodeArrayAny 解码顶层数组而不预设长度，供双布局（4 元新布局 / 6 元旧布局）识别。
+func decodeArrayAny(data []byte) ([]cbor.RawMessage, error) {
+	var values []cbor.RawMessage
+	if err := strictDec.Unmarshal(data, &values); err != nil {
+		return nil, err
+	}
+	return values, nil
+}
+
 func bstr(value []byte) []byte {
 	if value == nil {
 		return []byte{}

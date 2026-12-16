@@ -263,12 +263,18 @@ type deliveryRequestPreflight struct {
 	authorizationID    protocol.PaymentAuthorizationID
 	refundTemplateTxID pool.RefundTemplateTxID
 	expectedPrice      uint64
+	amountSatoshis     uint64
+	paymentRequired    bool
+	fileQuoteTermsID   protocol.FileQuoteTermsID
+	deadlineUnixSeconds int64
 }
 
 // preflightDeliveryRequest 是 InspectDeliveryRequest 与 DeliverContent 共用的
-// 无 payload 校验：从 exact evidence 重验请求签名、报价/开池绑定、时间、当前池
-// 状态、目标序号和容量，并从规范授权文档派生授权 ID 与有序内容哈希。
-func preflightDeliveryRequest(op string, facts protocol.Facts, quote *content.SignedFileQuote, checkpoint *poolCheckpoint, rawKind5 []byte) (*deliveryRequestPreflight, error) {
+// 无 payload 校验（统一 Kind 5）：报价验签与条款引用、买家签名、时序、批次上限，
+// 并按签名报价与已验证 seed 独立计算本批金额——金额为零必须无付款授权，金额
+// 大于零必须携带与池状态一致的授权。六元旧布局恒带授权，仍走完整池校验。
+// checkpoint 仅在请求带授权时被使用；seed 供金额分类，纯 seed 批次可空。
+func preflightDeliveryRequest(op string, facts protocol.Facts, quote *content.SignedFileQuote, checkpoint *poolCheckpoint, rawKind5 []byte, seed []byte) (*deliveryRequestPreflight, error) {
 	now, err := facts.RequireNow()
 	if err != nil {
 		return nil, err
@@ -281,11 +287,85 @@ func preflightDeliveryRequest(op string, facts protocol.Facts, quote *content.Si
 	if err != nil {
 		return nil, err
 	}
+	unified, err := content.DecodeUnifiedContentRequest(request.PaymentAuthorizationCBOR)
+	if err != nil {
+		return nil, err
+	}
+	localQuote := content.CloneSignedFileQuote(quote)
+	if localQuote == nil {
+		return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 6, "command", "quote is required")
+	}
+	verifiedQuote, err := content.VerifyQuoteEvidence(localQuote)
+	if err != nil {
+		return nil, err
+	}
+	quoteTerms := verifiedQuote.Terms()
+	if unified.FileQuoteTermsID != verifiedQuote.ID() {
+		return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 5, "file_quote_terms_id", "content request does not reference supplied quote")
+	}
+	if err := protocol.VerifyWireDocument(quoteTerms.BuyerPublicKey, protocol.WireVersion, 5, request.PaymentAuthorizationCBOR, request.BuyerPaymentAuthorizationSignature); err != nil {
+		return nil, protocol.Wrap(fmt.Errorf("buyer payment authorization signature invalid: %v", err), op, protocol.CodeInvalidSignature, 5, "buyer_payment_authorization_signature")
+	}
+	if !now.Before(verifiedQuote.ExpiresAt()) {
+		return nil, protocol.Errorf(op, protocol.CodeExpired, 5, "quote_expires_at_unix_seconds", "file quote is expired")
+	}
+	if now.Unix() >= unified.DeliveryDeadlineUnixSeconds {
+		return nil, protocol.Errorf(op, protocol.CodeExpired, 5, "delivery_deadline_unix_seconds", "delivery deadline has passed")
+	}
+	if unified.DeliveryDeadlineUnixSeconds > verifiedQuote.ExpiresAt().Unix() {
+		return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 5, "delivery_deadline_unix_seconds", "delivery deadline exceeds quote expiry")
+	}
+	if err := content.ValidateContentBatch(quoteTerms, unified.ContentHashes); err != nil {
+		return nil, err
+	}
+	batchHasBlocks := false
+	for _, hash := range unified.ContentHashes {
+		if !bytes.Equal(hash, quoteTerms.SeedHash) {
+			batchHasBlocks = true
+			break
+		}
+	}
+	// 带授权请求在无 seed 预检时先以授权增量为准，金额延迟到 Prepare 校验；
+	// 无授权请求含块时必须有 seed 才能独立判价（fail-closed）。
+	amountSatoshis := uint64(0)
+	amountKnown := len(seed) > 0 || !batchHasBlocks || unified.PaymentAuthorization == nil
+	if amountKnown {
+		amountSatoshis, err = content.ContentHashesPriceSatoshis(context.Background(), quoteTerms, unified.ContentHashes, seed)
+		if err != nil {
+			return nil, err
+		}
+	}
+	authorizationID, err := content.PaymentAuthorizationID(request.PaymentAuthorizationCBOR)
+	if err != nil {
+		return nil, err
+	}
+	if unified.PaymentAuthorization == nil {
+		if amountSatoshis != 0 {
+			return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 5, "price", "positive-amount request without payment authorization")
+		}
+	} else if !unified.Legacy && amountKnown && amountSatoshis == 0 {
+		// amountKnown=false（无 seed 的正额含块预检）时金额未知且以授权增量为准，
+		// 不得把未计算的 0 哨兵误判为零额；Prepare 持 payload+seed 时再全量校验。
+		return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 5, "price", "zero-amount request must not carry payment authorization")
+	}
+	if unified.PaymentAuthorization == nil {
+		return &deliveryRequestPreflight{
+			quoteTerms:          quoteTerms,
+			contentHashes:       unified.ContentHashes,
+			authorizationID:     authorizationID,
+			amountSatoshis:      0,
+			paymentRequired:     false,
+			fileQuoteTermsID:    unified.FileQuoteTermsID,
+			deadlineUnixSeconds: unified.DeliveryDeadlineUnixSeconds,
+		}, nil
+	}
+	if checkpoint == nil {
+		return nil, protocol.Errorf(op, protocol.CodeStateConflict, 5, "payment_authorization", "authorized request requires pool checkpoint")
+	}
 	opening := checkpoint.Opening()
 	previous := checkpoint.Payment()
-	localQuote := content.CloneSignedFileQuote(quote)
-	if localQuote == nil || opening == nil || previous == nil {
-		return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 6, "command", "quote and pool checkpoint are required")
+	if opening == nil || previous == nil {
+		return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 6, "command", "pool checkpoint is required")
 	}
 	engine, err := pool.NewMultisigPoolEngine(pool.MultisigPoolEngineConfig{BuyerPublicKey: opening.BuyerPublicKey, SellerPublicKey: opening.SellerPublicKey, ArbiterPublicKey: opening.ArbiterPublicKey})
 	if err != nil {
@@ -301,44 +381,62 @@ func preflightDeliveryRequest(op string, facts protocol.Facts, quote *content.Si
 	if err := refundGate(op, facts, deliveryLockDetails.RefundLockTime); err != nil {
 		return nil, err
 	}
-	authorization, quoteTerms, err := content.VerifyContentRequestEvidence(request, localQuote, opening)
-	if err != nil {
-		return nil, err
+	authorizationFields := unified.PaymentAuthorization
+	refundTemplateTxID := pool.RefundTemplateTxID(bytes.Clone(authorizationFields.RefundTemplateTxID))
+	if deliveryLockDetails.RefundTemplateTxID != refundTemplateTxID {
+		return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 5, "refund_template_txid", "content request is not bound to opening proof")
 	}
-	if err := content.CheckContentRequestTiming(authorization, quoteTerms, now); err != nil {
-		return nil, err
+	if !bytes.Equal(opening.BuyerPublicKey, quoteTerms.BuyerPublicKey) || !bytes.Equal(opening.SellerPublicKey, localQuote.SellerPublicKey) {
+		return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 5, "participant_public_keys", "pool participants do not match quote")
 	}
-	refundTemplateTxID := pool.RefundTemplateTxID(bytes.Clone(authorization.RefundTemplateTxID))
-	if previous.RefundTemplateTxID != refundTemplateTxID || previous.PaymentSequence+1 != authorization.PaymentSequence {
+	if !verifiedQuote.AllowsArbiter(opening.ArbiterPublicKey) {
+		return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 5, "supported_arbiter_public_keys", "opening arbiter is not allowed by quote")
+	}
+	if previous.RefundTemplateTxID != refundTemplateTxID || previous.PaymentSequence+1 != authorizationFields.PaymentSequence {
 		return nil, staleSequenceErr(op)
 	}
 	if err := engine.VerifyAcceptedPayment(previous, opening); err != nil {
 		return nil, fmt.Errorf("verify current pool state: %w", err)
 	}
-	if authorization.SellerAmountAfterSatoshis < previous.SellerAmountSatoshis {
+	if authorizationFields.SellerAmountAfterSatoshis < previous.SellerAmountSatoshis {
 		return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 6, "seller_amount_after_satoshis", "authorization amount cannot decrease")
 	}
-	if err := engine.CheckPaymentCapacity(pool.PaymentUpdateInput{Opening: opening, Previous: previous, PaymentSequence: authorization.PaymentSequence, SellerAmountAfterSatoshis: authorization.SellerAmountAfterSatoshis}); err != nil {
+	if err := engine.CheckPaymentCapacity(pool.PaymentUpdateInput{Opening: opening, Previous: previous, PaymentSequence: authorizationFields.PaymentSequence, SellerAmountAfterSatoshis: authorizationFields.SellerAmountAfterSatoshis}); err != nil {
 		return nil, fmt.Errorf("check delivery payment capacity: %w", err)
 	}
-	contentHashes, err := content.DecodeContentHashes(authorization.ContentHashesCBOR)
-	if err != nil {
-		return nil, err
+	expectedPrice := authorizationFields.SellerAmountAfterSatoshis - previous.SellerAmountSatoshis
+	if amountKnown && amountSatoshis != expectedPrice {
+		return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 6, "seller_amount_after_satoshis", "authorization amount does not match verified content price")
 	}
-	if err := content.ValidateContentBatch(quoteTerms, contentHashes); err != nil {
-		return nil, err
+	authorization := unified.LegacyAuthorization
+	if authorization == nil {
+		authorization = &content.PaymentAuthorization{
+			FileQuoteTermsID:            unified.FileQuoteTermsID,
+			RefundTemplateTxID:          append([]byte(nil), authorizationFields.RefundTemplateTxID...),
+			PaymentSequence:             authorizationFields.PaymentSequence,
+			SellerAmountAfterSatoshis:   authorizationFields.SellerAmountAfterSatoshis,
+			DeliveryDeadlineUnixSeconds: unified.DeliveryDeadlineUnixSeconds,
+		}
+		var err error
+		authorization.ContentHashesCBOR, err = content.EncodeContentHashes(unified.ContentHashes)
+		if err != nil {
+			return nil, err
+		}
 	}
-	authorizationID, err := content.PaymentAuthorizationID(request.PaymentAuthorizationCBOR)
-	if err != nil {
-		return nil, err
+	if !amountKnown {
+		amountSatoshis = expectedPrice
 	}
 	return &deliveryRequestPreflight{
-		authorization:      authorization,
-		quoteTerms:         quoteTerms,
-		contentHashes:      contentHashes,
-		authorizationID:    authorizationID,
-		refundTemplateTxID: refundTemplateTxID,
-		expectedPrice:      authorization.SellerAmountAfterSatoshis - previous.SellerAmountSatoshis,
+		authorization:       authorization,
+		quoteTerms:          quoteTerms,
+		contentHashes:       unified.ContentHashes,
+		authorizationID:     authorizationID,
+		refundTemplateTxID:  refundTemplateTxID,
+		expectedPrice:       expectedPrice,
+		amountSatoshis:      amountSatoshis,
+		paymentRequired:     true,
+		fileQuoteTermsID:    unified.FileQuoteTermsID,
+		deadlineUnixSeconds: unified.DeliveryDeadlineUnixSeconds,
 	}, nil
 }
 
@@ -349,15 +447,21 @@ func (workflow *workflow) DeliverContent(ctx context.Context, facts protocol.Fac
 	if err := workflow.requireSelf(op); err != nil {
 		return nil, err
 	}
-	opening := command.Pool.Opening()
-	if err := workflow.ensureOwnership(op, opening); err != nil {
-		return nil, err
+	if command.Pool != nil && command.Pool.Opening() != nil {
+		if err := workflow.ensureOwnership(op, command.Pool.Opening()); err != nil {
+			return nil, err
+		}
+	} else if !bytes.Equal(workflow.publicKey[:], command.Quote.SellerPublicKey) {
+		return nil, protocol.Errorf(op, protocol.CodeUnauthorized, 0, "seller_public_key", "workflow key does not match quote seller")
 	}
-	preflight, err := preflightDeliveryRequest(op, facts, command.Quote, command.Pool, command.RequestRaw)
+	preflight, err := preflightDeliveryRequest(op, facts, command.Quote, command.Pool, command.RequestRaw, command.Seed)
 	if err != nil {
 		return nil, err
 	}
-	previous := command.Pool.Payment()
+	var previous *pool.PaymentState
+	if command.Pool != nil {
+		previous = command.Pool.Payment()
+	}
 	payloads := make([][]byte, len(command.ContentPayloads))
 	for index := range command.ContentPayloads {
 		payloads[index] = append([]byte(nil), command.ContentPayloads[index]...)
@@ -367,8 +471,12 @@ func (workflow *workflow) DeliverContent(ctx context.Context, facts protocol.Fac
 	if err != nil {
 		return nil, err
 	}
-	if price != preflight.expectedPrice || preflight.authorization.SellerAmountAfterSatoshis != previous.SellerAmountSatoshis+price {
-		return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 6, "seller_amount_after_satoshis", "authorization amount or sequence does not match verified content price")
+	if preflight.paymentRequired {
+		if price != preflight.expectedPrice || preflight.authorization.SellerAmountAfterSatoshis != previous.SellerAmountSatoshis+price {
+			return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 6, "seller_amount_after_satoshis", "authorization amount or sequence does not match verified content price")
+		}
+	} else if price != 0 {
+		return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 6, "price", "unauthorized delivery price must be zero")
 	}
 	delivery, err := content.NewSignedContentDelivery(ctx, preflight.authorizationID, payloads, workflow.signer)
 	if err != nil {
@@ -378,7 +486,10 @@ func (workflow *workflow) DeliverContent(ctx context.Context, facts protocol.Fac
 	if err != nil {
 		return nil, err
 	}
-	checkpoint := &deliveryCheckpoint{refundTemplateTxID: preflight.refundTemplateTxID, authorizationID: preflight.authorizationID, paymentSequence: protocol.PaymentSequence(preflight.authorization.PaymentSequence), sellerAmountAfterSatoshis: protocol.Satoshis(preflight.authorization.SellerAmountAfterSatoshis)}
+	var checkpoint *deliveryCheckpoint
+	if preflight.paymentRequired {
+		checkpoint = &deliveryCheckpoint{refundTemplateTxID: preflight.refundTemplateTxID, authorizationID: preflight.authorizationID, paymentSequence: protocol.PaymentSequence(preflight.authorization.PaymentSequence), sellerAmountAfterSatoshis: protocol.Satoshis(preflight.authorization.SellerAmountAfterSatoshis)}
+	}
 	return &deliveryResult{Outbound: outbound, Checkpoint: checkpoint}, nil
 }
 
@@ -682,7 +793,7 @@ func (workflow *workflow) CompleteArbitratedPayment(ctx context.Context, facts p
 	if err != nil {
 		return nil, err
 	}
-	authorization, err := content.DecodePaymentAuthorization(claim.PaymentAuthorizationCBOR)
+	authorization, err := content.DecodeNormalizedPaymentAuthorization(claim.PaymentAuthorizationCBOR)
 	if err != nil {
 		return nil, err
 	}

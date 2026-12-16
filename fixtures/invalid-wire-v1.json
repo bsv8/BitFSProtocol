@@ -12,7 +12,7 @@
     { "name": "top-level-map", "hex": "a0", "error_code": "malformed_wire" },
     { "name": "non-canonical-version", "hex": "8418010358200303030303030303030303030303030303030303030303030303030303030303420708", "error_code": "non_canonical" },
     { "name": "unsupported-version", "hex": "83020140", "error_code": "unsupported_version" },
-    { "name": "unsupported-kind", "hex": "83010e40", "error_code": "unsupported_kind" },
+    { "name": "unsupported-kind", "hex": "8301186340", "error_code": "unsupported_kind" },
 
     { "name": "kind-1-outer-extra-field", "hex": "86010100000000", "error_code": "malformed_wire" },
     { "name": "kind-2-outer-extra-field", "hex": "89010200000000000000", "error_code": "malformed_wire" },

@@ -272,8 +272,9 @@ func TestContentPayloadsSubCBORValidation(t *testing.T) {
 	if _, err := EncodeContentPayloads(nil); err == nil {
 		t.Fatal("nil payload batch accepted")
 	}
-	if _, err := EncodeContentPayloads([][]byte{nil}); err == nil {
-		t.Fatal("empty payload accepted")
+	// 空 payload 仅可经后续哈希校验绑定 sha256("")（空文件种子），编码层放行。
+	if _, err := EncodeContentPayloads([][]byte{nil}); err != nil {
+		t.Fatalf("empty payload rejected: %v", err)
 	}
 	oversize := make([]byte, masterseed.BlockSize+1)
 	if _, err := EncodeContentPayloads([][]byte{oversize}); err == nil {

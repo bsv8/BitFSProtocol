@@ -297,7 +297,7 @@ type PurchaseRound struct {
 func (f *Fixture) RequestSeed(ctx context.Context, at time.Time) (*PurchaseRound, error) {
 	outbound, authorization, err := buyer.PrepareContentRequest(ctx, f.Facts(at), buyer.RequestContentInput{
 		QuoteRaw:         f.QuoteRaw,
-		Pool:             f.BuyerPool,
+		Pool:             &f.BuyerPool,
 		ContentHashes:    [][]byte{append([]byte(nil), f.SeedHash...)},
 		DeliveryDeadline: content.UnixSeconds(at.Add(30 * time.Minute).Unix()),
 	}, f.BuyerSigner)
@@ -327,7 +327,7 @@ func (f *Fixture) RequestSeed(ctx context.Context, at time.Time) (*PurchaseRound
 func (f *Fixture) DeliverRound(ctx context.Context, at time.Time, round *PurchaseRound, payloads [][]byte) error {
 	outbound, delivery, err := seller.PrepareDelivery(ctx, f.Facts(at), seller.DeliveryInput{
 		QuoteRaw:        f.QuoteRaw,
-		Pool:            f.SellerPool,
+		Pool:            &f.SellerPool,
 		RequestRaw:      round.Kind5Raw,
 		ContentPayloads: payloads,
 	}, f.SellerSigner)
@@ -343,7 +343,7 @@ func (f *Fixture) DeliverRound(ctx context.Context, at time.Time, round *Purchas
 func (f *Fixture) PayRound(ctx context.Context, at time.Time, round *PurchaseRound) error {
 	payloads, outbound, err := buyer.VerifyDelivery(ctx, f.Facts(at), buyer.VerifyDeliveryInput{
 		Authorization: round.Authorization,
-		Pool:          f.BuyerPool,
+		Pool:          &f.BuyerPool,
 		DeliveryRaw:   round.Kind6Raw,
 	}, f.BuyerSigner)
 	if err != nil {
@@ -465,7 +465,7 @@ func decodeSignedRequest(rawKind5 []byte) (*content.SignedContentRequest, *conte
 	if err != nil {
 		return nil, nil, err
 	}
-	terms, err := content.DecodePaymentAuthorization(request.PaymentAuthorizationCBOR)
+	terms, err := content.DecodeNormalizedPaymentAuthorization(request.PaymentAuthorizationCBOR)
 	if err != nil {
 		return nil, nil, err
 	}

@@ -60,8 +60,8 @@ type SellerDeliveryEvidence struct {
 type DeliveryInput struct {
 	// QuoteRaw 是本池对应的 exact Kind 1 报价字节。
 	QuoteRaw []byte
-	// Pool 是当前池普通证据包。
-	Pool SellerPoolEvidence
+	// Pool 是当前池普通证据包；仅请求带付款授权时必需。
+	Pool *SellerPoolEvidence
 	// RequestRaw 是买方发来的 exact Kind 5 bytes。
 	RequestRaw []byte
 	// ContentPayloads 是原始 payload 批次，顺序与授权哈希一一对应。
@@ -75,19 +75,27 @@ type DeliveryInput struct {
 type InspectDeliveryRequestInput struct {
 	// QuoteRaw 是与费用池绑定的 exact Kind 1 报价字节。
 	QuoteRaw []byte
-	// Pool 是包含开池证明与当前链上付款状态的卖方证据。
-	Pool SellerPoolEvidence
-	// RequestRaw 是买方签署的 exact Kind 5 付款授权字节。
+	// Pool 是包含开池证明与当前链上付款状态的卖方证据；仅请求带付款授权时必需。
+	Pool *SellerPoolEvidence
+	// RequestRaw 是买方签署的 exact Kind 5 字节（统一内容请求或历史付款授权布局）。
 	RequestRaw []byte
+	// Seed 在批次包含任何块时提供已验证 seed 原文以独立计算本批金额；纯 seed 批次可空。
+	Seed []byte
 }
 
 // DeliveryRequestSummary 是已通过 Kind 5、报价、开池、签名、时序与当前池状态
 // 预检的摘要。它不证明 payload 可用、属于 seed 或与授权价格相符；签署 Kind 6
 // 前仍必须调用 PrepareDelivery 完成全量内容验收。
 type DeliveryRequestSummary struct {
-	// PaymentAuthorizationID 是 SHA-256(exact payment_authorization_cbor)，用于
-	// 关联本次授权；它不同于目标付款状态序号 PaymentSequence。
+	// PaymentAuthorizationID 是 SHA-256(exact content_request_cbor)，与
+	// ContentRequestID 同值兼容；它不同于目标付款状态序号 PaymentSequence。
 	PaymentAuthorizationID protocol.PaymentAuthorizationID
+	// ContentRequestID 是统一请求查找 ID（完整请求主体哈希），Kind 6 绑定此 ID。
+	ContentRequestID protocol.PaymentAuthorizationID
+	// AmountSatoshis 是本批实际应付金额（按签名报价独立计价）。
+	AmountSatoshis protocol.Satoshis
+	// PaymentRequired 表示本批是否产生付款责任（金额大于零且携带付款授权）。
+	PaymentRequired bool
 	// FileQuoteTermsID 是该授权所引用的 exact 报价条款 ID。
 	FileQuoteTermsID protocol.FileQuoteTermsID
 	// RefundTemplateTxID 是该授权绑定的费用池 ID。
@@ -223,23 +231,34 @@ func InspectDeliveryRequest(facts protocol.Facts, input InspectDeliveryRequestIn
 	if err != nil {
 		return nil, err
 	}
-	checkpoint, err := internalPoolCheckpoint(input.Pool)
+	var checkpoint *poolCheckpoint
+	if input.Pool != nil {
+		checkpoint, err = internalPoolCheckpoint(*input.Pool)
+		if err != nil {
+			return nil, err
+		}
+	}
+	preflight, err := preflightDeliveryRequest(op, facts, quote, checkpoint, input.RequestRaw, input.Seed)
 	if err != nil {
 		return nil, err
 	}
-	preflight, err := preflightDeliveryRequest(op, facts, quote, checkpoint, input.RequestRaw)
-	if err != nil {
-		return nil, err
-	}
-	return &DeliveryRequestSummary{
+	summary := &DeliveryRequestSummary{
 		PaymentAuthorizationID:      preflight.authorizationID,
-		FileQuoteTermsID:            preflight.authorization.FileQuoteTermsID,
-		RefundTemplateTxID:          preflight.refundTemplateTxID,
-		PaymentSequence:             protocol.PaymentSequence(preflight.authorization.PaymentSequence),
-		SellerAmountAfterSatoshis:   protocol.Satoshis(preflight.authorization.SellerAmountAfterSatoshis),
-		DeliveryDeadlineUnixSeconds: content.UnixSeconds(preflight.authorization.DeliveryDeadlineUnixSeconds),
+		ContentRequestID:            preflight.authorizationID,
+		AmountSatoshis:              protocol.Satoshis(preflight.amountSatoshis),
+		PaymentRequired:             preflight.paymentRequired,
+		DeliveryDeadlineUnixSeconds: content.UnixSeconds(preflight.deadlineUnixSeconds),
 		ContentHashes:               cloneByteBatch(preflight.contentHashes),
-	}, nil
+	}
+	if preflight.authorization != nil {
+		summary.FileQuoteTermsID = preflight.authorization.FileQuoteTermsID
+		summary.RefundTemplateTxID = preflight.refundTemplateTxID
+		summary.PaymentSequence = protocol.PaymentSequence(preflight.authorization.PaymentSequence)
+		summary.SellerAmountAfterSatoshis = protocol.Satoshis(preflight.authorization.SellerAmountAfterSatoshis)
+	} else {
+		summary.FileQuoteTermsID = preflight.fileQuoteTermsID
+	}
+	return summary, nil
 }
 
 // PrepareDelivery 完成 quote/opening/时序/序号/容量/价格/payload 全量校验后
@@ -255,9 +274,12 @@ func PrepareDelivery(ctx context.Context, facts protocol.Facts, input DeliveryIn
 	if err != nil {
 		return wire.Artifact{}, SellerDeliveryEvidence{}, err
 	}
-	checkpoint, err := internalPoolCheckpoint(input.Pool)
-	if err != nil {
-		return wire.Artifact{}, SellerDeliveryEvidence{}, err
+	var checkpoint *poolCheckpoint
+	if input.Pool != nil {
+		checkpoint, err = internalPoolCheckpoint(*input.Pool)
+		if err != nil {
+			return wire.Artifact{}, SellerDeliveryEvidence{}, err
+		}
 	}
 	result, err := workflow.DeliverContent(ctx, facts, deliveryCommand{
 		Quote:           signedQuote,
@@ -575,7 +597,7 @@ func decodeSignedContentRequest(raw []byte) (*content.SignedContentRequest, *con
 	if err != nil {
 		return nil, nil, err
 	}
-	terms, err := content.DecodePaymentAuthorization(request.PaymentAuthorizationCBOR)
+	terms, err := content.DecodeNormalizedPaymentAuthorization(request.PaymentAuthorizationCBOR)
 	if err != nil {
 		return nil, nil, err
 	}

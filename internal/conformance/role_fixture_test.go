@@ -238,7 +238,7 @@ func buildRoleFixture(t *testing.T) *roleFixture {
 	}
 	kind5, authEvidence, err := buyer.PrepareContentRequest(ctx, roleFacts(1999999000), buyer.RequestContentInput{
 		QuoteRaw:         quoteArtifact.Bytes(),
-		Pool:             buyerPool,
+		Pool:             &buyerPool,
 		ContentHashes:    [][]byte{seedHash},
 		DeliveryDeadline: content.UnixSeconds(1999999500),
 		Seed:             seed,
@@ -252,7 +252,7 @@ func buildRoleFixture(t *testing.T) *roleFixture {
 	}
 	kind6, _, err := seller.PrepareDelivery(ctx, roleFacts(1999999000), seller.DeliveryInput{
 		QuoteRaw:        quoteArtifact.Bytes(),
-		Pool:            sellerPool,
+		Pool:            &sellerPool,
 		RequestRaw:      kind5.Bytes(),
 		ContentPayloads: [][]byte{seed},
 		Seed:            seed,
@@ -262,7 +262,7 @@ func buildRoleFixture(t *testing.T) *roleFixture {
 	}
 	_, kind7, err := buyer.VerifyDelivery(ctx, roleFacts(1999999000), buyer.VerifyDeliveryInput{
 		Authorization: authEvidence,
-		Pool:          buyerPool,
+		Pool:          &buyerPool,
 		DeliveryRaw:   kind6.Bytes(),
 		Seed:          seed,
 	}, buyerSigner)
@@ -760,7 +760,7 @@ func TestRoleFixtureInspectDeliveryRequest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rebuild seller pool from shared opening fixture: %v", err)
 	}
-	input := seller.InspectDeliveryRequestInput{QuoteRaw: kind1, Pool: sellerPool, RequestRaw: kind5}
+	input := seller.InspectDeliveryRequestInput{QuoteRaw: kind1, Pool: &sellerPool, RequestRaw: kind5}
 	summary, err := seller.InspectDeliveryRequest(roleFacts(frozen.FactsNowUnix), input)
 	if err != nil {
 		t.Fatalf("inspect shared Kind 5 fixture: %v", err)
@@ -776,7 +776,7 @@ func TestRoleFixtureInspectDeliveryRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	authorization, err := content.DecodePaymentAuthorization(request.PaymentAuthorizationCBOR)
+	authorization, err := content.DecodeNormalizedPaymentAuthorization(request.PaymentAuthorizationCBOR)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -805,13 +805,13 @@ func TestRoleFixtureInspectDeliveryRequest(t *testing.T) {
 	}
 
 	tampered := tamperKind5Signature(t, kind5)
-	if _, err := seller.InspectDeliveryRequest(roleFacts(frozen.FactsNowUnix), seller.InspectDeliveryRequestInput{QuoteRaw: kind1, Pool: sellerPool, RequestRaw: tampered}); !protocol.IsCode(err, protocol.CodeInvalidSignature) {
+	if _, err := seller.InspectDeliveryRequest(roleFacts(frozen.FactsNowUnix), seller.InspectDeliveryRequestInput{QuoteRaw: kind1, Pool: &sellerPool, RequestRaw: tampered}); !protocol.IsCode(err, protocol.CodeInvalidSignature) {
 		t.Fatalf("tampered buyer signature inspection error = %v", err)
 	}
 
 	stalePool := sellerPool
 	stalePool.LatestPaymentRawTx = decodeHex(t, frozen.PaymentMerged.Hex)
-	if _, err := seller.InspectDeliveryRequest(roleFacts(frozen.FactsNowUnix), seller.InspectDeliveryRequestInput{QuoteRaw: kind1, Pool: stalePool, RequestRaw: kind5}); !protocol.IsCode(err, protocol.CodeStateConflict) {
+	if _, err := seller.InspectDeliveryRequest(roleFacts(frozen.FactsNowUnix), seller.InspectDeliveryRequestInput{QuoteRaw: kind1, Pool: &stalePool, RequestRaw: kind5}); !protocol.IsCode(err, protocol.CodeStateConflict) {
 		t.Fatalf("stale request inspection error = %v", err)
 	}
 }
@@ -1138,11 +1138,11 @@ func TestRoleRejectVectorsMatchFrozen(t *testing.T) {
 			case "facts_at_expiry":
 				_, runErr = buyer.AcceptQuote(roleFacts(2000000000), kind1)
 			case "signature_last_byte_flip":
-				_, _, runErr = seller.PrepareDelivery(ctx, facts, seller.DeliveryInput{QuoteRaw: kind1, Pool: sellerPool, RequestRaw: tamperKind5Signature(t, kind5), ContentPayloads: [][]byte{seed}, Seed: seed}, sellerSigner)
+				_, _, runErr = seller.PrepareDelivery(ctx, facts, seller.DeliveryInput{QuoteRaw: kind1, Pool: &sellerPool, RequestRaw: tamperKind5Signature(t, kind5), ContentPayloads: [][]byte{seed}, Seed: seed}, sellerSigner)
 			case "delivery_deadline_beyond_quote":
-				_, _, runErr = buyer.PrepareContentRequest(ctx, facts, buyer.RequestContentInput{QuoteRaw: kind1, Pool: buyerInitial, ContentHashes: [][]byte{seedHash}, DeliveryDeadline: 2000000001, Seed: seed}, buyerSigner)
+				_, _, runErr = buyer.PrepareContentRequest(ctx, facts, buyer.RequestContentInput{QuoteRaw: kind1, Pool: &buyerInitial, ContentHashes: [][]byte{seedHash}, DeliveryDeadline: 2000000001, Seed: seed}, buyerSigner)
 			case "payload_last_byte_flip":
-				_, _, runErr = buyer.VerifyDelivery(ctx, facts, buyer.VerifyDeliveryInput{Authorization: authorization, Pool: buyerInitial, DeliveryRaw: tamperKind6Payload(t, kind6), Seed: seed}, buyerSigner)
+				_, _, runErr = buyer.VerifyDelivery(ctx, facts, buyer.VerifyDeliveryInput{Authorization: authorization, Pool: &buyerInitial, DeliveryRaw: tamperKind6Payload(t, kind6), Seed: seed}, buyerSigner)
 			case "authorization_id_first_byte_flip":
 				_, _, runErr = seller.CompletePayment(ctx, facts, seller.CompletePaymentInput{Pool: poolWithLatest, Delivery: delivery, RequestRaw: kind5, UpdateRaw: tamperKind7AuthorizationID(t, kind7)}, sellerSigner)
 			case "receipt_signature_last_byte_flip":
@@ -1164,7 +1164,7 @@ func TestRoleRejectVectorsMatchFrozen(t *testing.T) {
 				kind5Capacity := decodeHex(t, malicious.Kind5Capacity)
 				_, _, runErr = seller.CompletePayment(ctx, facts, seller.CompletePaymentInput{Pool: poolWithLatest, Delivery: maliciousDelivery(malicious.Kind5Capacity, malicious.Kind6Capacity), RequestRaw: kind5Capacity, UpdateRaw: decodeHex(t, malicious.Kind7Capacity)}, sellerSigner)
 			case "price_mismatch_second_round":
-				_, _, runErr = buyer.VerifyDelivery(ctx, facts, buyer.VerifyDeliveryInput{Authorization: buyer.BuyerAuthorizationEvidence{RawKind1: kind1, RawKind5: decodeHex(t, malicious.Kind5PriceMismatch)}, Pool: buyerPaid, DeliveryRaw: decodeHex(t, malicious.Kind6PriceMismatch), Seed: seed}, buyerSigner)
+				_, _, runErr = buyer.VerifyDelivery(ctx, facts, buyer.VerifyDeliveryInput{Authorization: buyer.BuyerAuthorizationEvidence{RawKind1: kind1, RawKind5: decodeHex(t, malicious.Kind5PriceMismatch)}, Pool: &buyerPaid, DeliveryRaw: decodeHex(t, malicious.Kind6PriceMismatch), Seed: seed}, buyerSigner)
 			default:
 				t.Fatalf("未实现的拒绝向量 mutation: %s", vector.Mutation)
 			}

@@ -25,7 +25,7 @@ func ValidateRequestEvidence(request *ArbitrationRequest) (*ArbitrationClaim, *c
 	if err != nil {
 		return nil, nil, nil, nil, protocol.ArbitrationClaimID{}, protocol.PaymentAuthorizationID{}, pool.MultisigPoolPublicKeys{}, err
 	}
-	authorization, err := content.DecodePaymentAuthorization(claim.PaymentAuthorizationCBOR)
+	authorization, err := content.DecodeNormalizedPaymentAuthorization(claim.PaymentAuthorizationCBOR)
 	if err != nil {
 		return nil, nil, nil, nil, protocol.ArbitrationClaimID{}, protocol.PaymentAuthorizationID{}, pool.MultisigPoolPublicKeys{}, err
 	}

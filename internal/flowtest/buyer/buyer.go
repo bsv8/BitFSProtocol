@@ -266,7 +266,7 @@ func (w *Workflow) RequestContent(ctx context.Context, facts protocol.Facts, com
 	}
 	outbound, evidence, err := realbuyer.PrepareContentRequest(ctx, facts, realbuyer.RequestContentInput{
 		QuoteRaw:         quoteRaw,
-		Pool:             command.Pool.evidence,
+		Pool:             &command.Pool.evidence,
 		ContentHashes:    command.ContentHashes,
 		DeliveryDeadline: command.DeliveryDeadline,
 		Seed:             command.Seed,
@@ -312,7 +312,7 @@ func (w *Workflow) VerifyDeliveryAndPreparePayment(ctx context.Context, facts pr
 	}
 	payloads, outbound, err := realbuyer.VerifyDelivery(ctx, facts, realbuyer.VerifyDeliveryInput{
 		Authorization: realbuyer.BuyerAuthorizationEvidence{RawKind1: quoteRaw, RawKind5: signedRequestRaw(command.Request)},
-		Pool:          command.Pool.evidence,
+		Pool:          &command.Pool.evidence,
 		DeliveryRaw:   command.DeliveryRaw,
 		Seed:          command.Seed,
 	}, w.signer)

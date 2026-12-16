@@ -202,8 +202,10 @@ func (workflow *workflow) PrepareFundingDelivery(poolCheckpoint *poolCheckpoint)
 	return wire.EncodeFundingTransactionDelivery(delivery)
 }
 
-// RequestContent 验证报价/池/批次上下文/聚合价格/余额后签署 003：返回待发送
-// Kind 5 Artifact、授权 typed ID 与必须先持久化的 authorizationCheckpoint。
+// RequestContent 验证报价/批次上下文/聚合价格后签署统一 Kind 5：本批金额
+// 为零时不携带付款授权且不触达任何费用池证据；金额大于零时必须已有可用池并
+// 携带与池状态一致的付款授权。返回待发送 Kind 5 Artifact、请求 ID 与必须先
+// 持久化的 authorizationCheckpoint。
 func (workflow *workflow) RequestContent(ctx context.Context, facts protocol.Facts, command requestContentCommand) (*requestContentResult, error) {
 	const op = "buyer.RequestContent"
 	if err := workflow.requireSelf(op); err != nil {
@@ -213,11 +215,66 @@ func (workflow *workflow) RequestContent(ctx context.Context, facts protocol.Fac
 	if err != nil {
 		return nil, err
 	}
+	if command.Quote == nil {
+		return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 5, "command", "verified quote is required")
+	}
+	terms := command.Quote.Terms()
+	// 时间无关证据已由 AcceptQuote 完成；这里做角色绑定与本操作唯一一次的
+	// 显式时间比较。报价/时序/批次与金额计算不依赖费用池，先行完成。
+	if !bytes.Equal(terms.BuyerPublicKey, workflow.publicKey[:]) {
+		return nil, protocol.Errorf(op, protocol.CodeUnauthorized, 5, "buyer_public_key", "signer does not match quote buyer")
+	}
+	if int64(command.DeliveryDeadline) <= now.Unix() {
+		return nil, protocol.Errorf(op, protocol.CodeExpired, 5, "delivery_deadline_unix_seconds", "delivery deadline is not in the future")
+	}
+	if !now.Before(command.Quote.ExpiresAt()) {
+		return nil, protocol.Errorf(op, protocol.CodeExpired, 5, "quote_expires_at_unix_seconds", "file quote is expired")
+	}
+	if int64(command.DeliveryDeadline) > command.Quote.ExpiresAt().Unix() {
+		return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 5, "delivery_deadline_unix_seconds", "delivery deadline exceeds quote expiry")
+	}
+	contentHashes := make([][]byte, len(command.ContentHashes))
+	for index, hash := range command.ContentHashes {
+		contentHashes[index] = append([]byte(nil), hash...)
+	}
+	if err := content.ValidateContentBatch(terms, contentHashes); err != nil {
+		return nil, err
+	}
+	seed := append([]byte(nil), command.Seed...)
+	price, err := content.ContentHashesPriceSatoshis(ctx, terms, contentHashes, seed)
+	if err != nil {
+		return nil, err
+	}
+	if price == 0 {
+		// 本批金额为零：统一请求不携带付款授权，不触达任何费用池证据
+		// （即使已有可用池也不推进其付款序号），仍对完整请求主体签名。
+		signedRequest, err := content.NewSignedUnifiedContentRequest(ctx, &content.UnifiedContentRequest{
+			FileQuoteTermsID:            command.Quote.ID(),
+			ContentHashes:               contentHashes,
+			DeliveryDeadlineUnixSeconds: int64(command.DeliveryDeadline),
+		}, workflow.signer)
+		if err != nil {
+			return nil, err
+		}
+		requestID, err := content.PaymentAuthorizationID(signedRequest.PaymentAuthorizationCBOR)
+		if err != nil {
+			return nil, err
+		}
+		outbound, err := wire.EncodeContentRequest(signedRequest)
+		if err != nil {
+			return nil, err
+		}
+		return &requestContentResult{
+			Outbound:        outbound,
+			AuthorizationID: requestID,
+			Checkpoint:      &authorizationCheckpoint{authorizationID: requestID, request: signedRequest},
+		}, nil
+	}
+	if command.Pool == nil || command.Pool.Opening() == nil || command.Pool.Payment() == nil {
+		return nil, protocol.Errorf(op, protocol.CodeStateConflict, 5, "payment_authorization", "positive-amount request requires pool checkpoint")
+	}
 	opening := command.Pool.Opening()
 	previous := command.Pool.Payment()
-	if command.Quote == nil || opening == nil || previous == nil {
-		return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 5, "command", "verified quote and pool checkpoint are required")
-	}
 	openingDetails, err := pool.DeriveOpeningDetails(opening)
 	if err != nil {
 		return nil, fmt.Errorf("derive pool opening details: %w", err)
@@ -240,21 +297,6 @@ func (workflow *workflow) RequestContent(ctx context.Context, facts protocol.Fac
 	if err := facts.CheckRefundNotExpired(protocol.RefundLockTime(openingLockDetails.RefundLockTime)); err != nil {
 		return nil, protocol.WrapClassified(err, op, 5, "refund_locktime")
 	}
-	terms := command.Quote.Terms()
-	// 时间无关证据已由 AcceptQuote 完成；这里做角色绑定与本操作唯一一次的
-	// 显式时间比较。
-	if !bytes.Equal(terms.BuyerPublicKey, workflow.publicKey[:]) {
-		return nil, protocol.Errorf(op, protocol.CodeUnauthorized, 5, "buyer_public_key", "signer does not match quote buyer")
-	}
-	if int64(command.DeliveryDeadline) <= now.Unix() {
-		return nil, protocol.Errorf(op, protocol.CodeExpired, 5, "delivery_deadline_unix_seconds", "delivery deadline is not in the future")
-	}
-	if !now.Before(command.Quote.ExpiresAt()) {
-		return nil, protocol.Errorf(op, protocol.CodeExpired, 5, "quote_expires_at_unix_seconds", "file quote is expired")
-	}
-	if int64(command.DeliveryDeadline) > command.Quote.ExpiresAt().Unix() {
-		return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 5, "delivery_deadline_unix_seconds", "delivery deadline exceeds quote expiry")
-	}
 	if !bytes.Equal(opening.BuyerPublicKey, terms.BuyerPublicKey) || !bytes.Equal(opening.SellerPublicKey, command.Quote.SellerPublicKey()) {
 		return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 5, "participant_public_keys", "pool participants do not match quote")
 	}
@@ -273,22 +315,6 @@ func (workflow *workflow) RequestContent(ctx context.Context, facts protocol.Fac
 		}
 	}
 	targetSequence := previous.PaymentSequence + 1
-	contentHashes := make([][]byte, len(command.ContentHashes))
-	for index, hash := range command.ContentHashes {
-		contentHashes[index] = append([]byte(nil), hash...)
-	}
-	contentHashesCBOR, err := content.EncodeContentHashes(contentHashes)
-	if err != nil {
-		return nil, err
-	}
-	if err := content.ValidateContentBatch(terms, contentHashes); err != nil {
-		return nil, err
-	}
-	seed := append([]byte(nil), command.Seed...)
-	price, err := content.ContentHashesPriceSatoshis(ctx, terms, contentHashes, seed)
-	if err != nil {
-		return nil, err
-	}
 	if previous.SellerAmountSatoshis > ^uint64(0)-price {
 		return nil, protocol.Errorf(op, protocol.CodeInsufficientBalance, 5, "seller_amount_after_satoshis", "aggregate price exceeds remaining pool balance")
 	}
@@ -296,15 +322,16 @@ func (workflow *workflow) RequestContent(ctx context.Context, facts protocol.Fac
 	if err := engine.CheckPaymentCapacity(pool.PaymentUpdateInput{Opening: opening, Previous: previous, PaymentSequence: targetSequence, SellerAmountAfterSatoshis: sellerAmountAfter}); err != nil {
 		return nil, err
 	}
-	requestTerms := &content.PaymentAuthorization{
+	signedRequest, err := content.NewSignedUnifiedContentRequest(ctx, &content.UnifiedContentRequest{
 		FileQuoteTermsID:            command.Quote.ID(),
-		RefundTemplateTxID:          refundTemplateTxID[:],
-		PaymentSequence:             targetSequence,
-		SellerAmountAfterSatoshis:   sellerAmountAfter,
-		ContentHashesCBOR:           contentHashesCBOR,
+		ContentHashes:               contentHashes,
 		DeliveryDeadlineUnixSeconds: int64(command.DeliveryDeadline),
-	}
-	signedRequest, err := content.NewSignedContentRequest(ctx, requestTerms, workflow.signer)
+		PaymentAuthorization: &content.PaymentAuthorizationFields{
+			RefundTemplateTxID:        append([]byte(nil), refundTemplateTxID[:]...),
+			PaymentSequence:           targetSequence,
+			SellerAmountAfterSatoshis: sellerAmountAfter,
+		},
+	}, workflow.signer)
 	if err != nil {
 		return nil, err
 	}
@@ -323,17 +350,20 @@ func (workflow *workflow) RequestContent(ctx context.Context, facts protocol.Fac
 	}, nil
 }
 
-// VerifyDeliveryAndPreparePayment 验收 exact Kind 6 并产生整个批次的唯一
-// Kind 7 签名凭证。方法名显式暴露"会产生买方交易签名"；先保存 payloads 与
-// Result 再发送 Outbound。
-func (workflow *workflow) VerifyDeliveryAndPreparePayment(ctx context.Context, facts protocol.Facts, command verifyDeliveryCommand) (*paymentPreparationResult, error) {
-	const op = "buyer.VerifyDeliveryAndPreparePayment"
+// VerifyContent 统一验收 exact Kind 6：不产生任何签名。校验原请求身份、
+// 报价、卖方签名、载荷数量/顺序/逐项哈希、Seed 归属与批次金额；金额与付款
+// 责任由协议按实际清单独立判定（带授权时才触达费用池证据）。
+func (workflow *workflow) VerifyContent(ctx context.Context, facts protocol.Facts, command verifyContentCommand) (*verifiedContentResult, error) {
+	const op = "buyer.VerifyContent"
 	if err := workflow.requireSelf(op); err != nil {
 		return nil, err
 	}
 	now, err := facts.RequireNow()
 	if err != nil {
 		return nil, err
+	}
+	if command.Quote == nil || command.Request == nil || command.Request.Request() == nil {
+		return nil, protocol.Errorf(op, protocol.CodeStateConflict, 6, "command", "verified quote and persisted request are required")
 	}
 	deliveryArtifact, err := wire.ParseAs(wire.ContentDelivery, command.DeliveryRaw)
 	if err != nil {
@@ -343,12 +373,74 @@ func (workflow *workflow) VerifyDeliveryAndPreparePayment(ctx context.Context, f
 	if err != nil {
 		return nil, err
 	}
-	if command.Pool == nil || command.Pool.Opening() == nil || command.Request == nil || command.Request.Request() == nil {
-		return nil, protocol.Errorf(op, protocol.CodeStateConflict, 6, "command", "pool checkpoint and persisted authorization are required")
+	terms := command.Quote.Terms()
+	if !bytes.Equal(terms.BuyerPublicKey, workflow.publicKey[:]) {
+		return nil, protocol.Errorf(op, protocol.CodeUnauthorized, 6, "buyer_public_key", "signer does not match quote buyer")
+	}
+	if !now.Before(command.Quote.ExpiresAt()) {
+		return nil, protocol.Errorf(op, protocol.CodeExpired, 5, "quote_expires_at_unix_seconds", "file quote is expired")
+	}
+	localRequest := command.Request.Request()
+	unified, err := content.DecodeUnifiedContentRequest(localRequest.PaymentAuthorizationCBOR)
+	if err != nil {
+		return nil, err
+	}
+	if unified.FileQuoteTermsID != command.Quote.ID() {
+		return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 5, "file_quote_terms_id", "content request does not reference supplied quote")
+	}
+	if err := protocol.VerifyWireDocument(terms.BuyerPublicKey, protocol.WireVersion, 5, localRequest.PaymentAuthorizationCBOR, localRequest.BuyerPaymentAuthorizationSignature); err != nil {
+		return nil, protocol.Wrap(fmt.Errorf("buyer payment authorization signature invalid: %v", err), op, protocol.CodeInvalidSignature, 5, "buyer_payment_authorization_signature")
+	}
+	if now.Unix() >= unified.DeliveryDeadlineUnixSeconds {
+		return nil, protocol.Errorf(op, protocol.CodeExpired, 5, "delivery_deadline_unix_seconds", "delivery deadline has passed")
+	}
+	if unified.DeliveryDeadlineUnixSeconds > command.Quote.ExpiresAt().Unix() {
+		return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 5, "delivery_deadline_unix_seconds", "delivery deadline exceeds quote expiry")
+	}
+	requestID := command.Request.AuthorizationID()
+	recomputedID, err := content.PaymentAuthorizationID(localRequest.PaymentAuthorizationCBOR)
+	if err != nil {
+		return nil, err
+	}
+	if recomputedID != requestID {
+		return nil, protocol.Errorf(op, protocol.CodeStateConflict, 6, "payment_authorization_id", "persisted authorization does not match its exact bytes")
+	}
+	if err := protocol.VerifyWireDocument(command.Quote.SellerPublicKey(), protocol.WireVersion, 6, delivery.ContentDeliveryCBOR, delivery.SellerContentDeliverySignature); err != nil {
+		return nil, protocol.Wrap(err, op, protocol.CodeInvalidSignature, 6, "seller_content_delivery_signature")
+	}
+	deliveryAuthorizationID, err := content.DecodeContentDeliveryDocument(delivery.ContentDeliveryCBOR)
+	if err != nil {
+		return nil, err
+	}
+	if deliveryAuthorizationID != requestID {
+		return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 6, "content_delivery_cbor", "delivery does not reference supplied request")
+	}
+	payloads, err := content.DecodeContentPayloads(delivery.ContentPayloadsCBOR)
+	if err != nil {
+		return nil, err
+	}
+	seed := append([]byte(nil), command.Seed...)
+	price, err := content.VerifyDeliveryPrice(ctx, terms, unified.ContentHashes, payloads, seed)
+	if err != nil {
+		return nil, err
+	}
+	if unified.PaymentAuthorization == nil {
+		if price != 0 {
+			return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 6, "price", "positive-amount delivery without payment authorization")
+		}
+		return &verifiedContentResult{Payloads: clonePayloads(payloads), RequestID: requestID, AmountSatoshis: price, PaymentRequired: false}, nil
+	}
+	if !unified.Legacy && price == 0 {
+		return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 6, "price", "zero-amount delivery must not carry payment authorization")
+	}
+	if command.Pool == nil || command.Pool.Opening() == nil {
+		return nil, protocol.Errorf(op, protocol.CodeStateConflict, 6, "payment_authorization", "authorized delivery requires pool checkpoint")
 	}
 	opening := command.Pool.Opening()
 	previous := command.Pool.Payment()
-	localRequest := command.Request.Request()
+	if previous == nil {
+		return nil, protocol.Errorf(op, protocol.CodeStateConflict, 6, "command", "pool checkpoint is incomplete")
+	}
 	if err := ensureOwnership(workflow.publicKey[:], opening); err != nil {
 		return nil, err
 	}
@@ -366,11 +458,8 @@ func (workflow *workflow) VerifyDeliveryAndPreparePayment(ctx context.Context, f
 	if err := facts.CheckRefundNotExpired(protocol.RefundLockTime(openingLockDetails.RefundLockTime)); err != nil {
 		return nil, protocol.WrapClassified(err, op, 6, "refund_locktime")
 	}
-	requestTerms, quoteTerms, err := content.VerifyContentRequestEvidence(localRequest, command.Quote.Quote(), opening)
-	if err != nil {
-		return nil, err
-	}
-	refundTemplateTxID := pool.RefundTemplateTxID(bytes.Clone(requestTerms.RefundTemplateTxID))
+	authorizationFields := unified.PaymentAuthorization
+	refundTemplateTxID := pool.RefundTemplateTxID(bytes.Clone(authorizationFields.RefundTemplateTxID))
 	openingDetails, err := pool.DeriveOpeningDetails(opening)
 	if err != nil {
 		return nil, fmt.Errorf("derive pool opening details: %w", err)
@@ -378,40 +467,13 @@ func (workflow *workflow) VerifyDeliveryAndPreparePayment(ctx context.Context, f
 	if openingDetails.RefundTemplateTxID != refundTemplateTxID {
 		return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 6, "refund_template_txid", "content request is not bound to opening proof")
 	}
-	// 本操作唯一一份显式时间事实同时用于报价过期与交付截止判断。
-	if err := content.CheckContentRequestTiming(requestTerms, quoteTerms, now); err != nil {
-		return nil, err
+	if !bytes.Equal(opening.BuyerPublicKey, terms.BuyerPublicKey) || !bytes.Equal(opening.SellerPublicKey, command.Quote.SellerPublicKey()) {
+		return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 6, "participant_public_keys", "pool participants do not match quote")
 	}
-	// 重新计算 003 授权 ID 并与 content_delivery_cbor 绑定值逐字节比较。
-	requestID := command.Request.AuthorizationID()
-	recomputedID, err := content.PaymentAuthorizationID(localRequest.PaymentAuthorizationCBOR)
-	if err != nil {
-		return nil, err
+	if !command.Quote.AllowsArbiter(opening.ArbiterPublicKey) {
+		return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 6, "supported_arbiter_public_keys", "opening arbiter is not allowed by quote")
 	}
-	if recomputedID != requestID {
-		return nil, protocol.Errorf(op, protocol.CodeStateConflict, 6, "payment_authorization_id", "persisted authorization does not match its exact bytes")
-	}
-	deliveryAuthorizationID, err := content.DecodeContentDeliveryDocument(delivery.ContentDeliveryCBOR)
-	if err != nil {
-		return nil, err
-	}
-	if deliveryAuthorizationID != requestID {
-		return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 6, "content_delivery_cbor", "delivery does not reference supplied request")
-	}
-	contentHashes, err := content.DecodeContentHashes(requestTerms.ContentHashesCBOR)
-	if err != nil {
-		return nil, err
-	}
-	payloads, err := content.DecodeContentPayloads(delivery.ContentPayloadsCBOR)
-	if err != nil {
-		return nil, err
-	}
-	seed := append([]byte(nil), command.Seed...)
-	price, err := content.VerifyDeliveryPrice(ctx, quoteTerms, contentHashes, payloads, seed)
-	if err != nil {
-		return nil, err
-	}
-	if previous == nil || previous.RefundTemplateTxID != refundTemplateTxID || previous.PaymentSequence+1 != requestTerms.PaymentSequence {
+	if previous.RefundTemplateTxID != refundTemplateTxID || previous.PaymentSequence+1 != authorizationFields.PaymentSequence {
 		return nil, staleSequenceErr(op)
 	}
 	if !command.Pool.buyerLocal {
@@ -422,10 +484,66 @@ func (workflow *workflow) VerifyDeliveryAndPreparePayment(ctx context.Context, f
 	if previous.PaymentSequence >= ^uint32(0)-1 {
 		return nil, staleSequenceErr(op)
 	}
-	if previous.SellerAmountSatoshis > ^uint64(0)-price || requestTerms.SellerAmountAfterSatoshis != previous.SellerAmountSatoshis+price {
+	if previous.SellerAmountSatoshis > ^uint64(0)-price || authorizationFields.SellerAmountAfterSatoshis != previous.SellerAmountSatoshis+price {
 		return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 7, "seller_amount_after_satoshis", "seller amount does not match aggregate content price")
 	}
-	updateInput := pool.PaymentUpdateInput{Opening: opening, Previous: previous, PaymentSequence: requestTerms.PaymentSequence, SellerAmountAfterSatoshis: requestTerms.SellerAmountAfterSatoshis, BuyerLocal: command.Pool.buyerLocal}
+	if err := engine.CheckPaymentCapacity(pool.PaymentUpdateInput{Opening: opening, Previous: previous, PaymentSequence: authorizationFields.PaymentSequence, SellerAmountAfterSatoshis: authorizationFields.SellerAmountAfterSatoshis}); err != nil {
+		return nil, err
+	}
+	return &verifiedContentResult{Payloads: clonePayloads(payloads), RequestID: requestID, AmountSatoshis: price, PaymentRequired: true}, nil
+}
+
+// PrepareDeliveryPayment 为已验货且带付款责任的交付生成 exact Kind 7；必须在验货结果
+// 可靠保存后调用。零额交付没有付款责任，拒绝生成。
+func (workflow *workflow) PrepareDeliveryPayment(ctx context.Context, facts protocol.Facts, command preparePaymentCommand) (*paymentPreparationResult, error) {
+	const op = "buyer.PrepareDeliveryPayment"
+	if err := workflow.requireSelf(op); err != nil {
+		return nil, err
+	}
+	if command.Verified == nil || !command.Verified.PaymentRequired {
+		return nil, protocol.Errorf(op, protocol.CodeStateConflict, 7, "payment_required", "zero-amount delivery has no payment responsibility")
+	}
+	if command.Pool == nil || command.Pool.Opening() == nil || command.Request == nil || command.Request.Request() == nil {
+		return nil, protocol.Errorf(op, protocol.CodeStateConflict, 7, "command", "pool checkpoint and persisted authorization are required")
+	}
+	opening := command.Pool.Opening()
+	previous := command.Pool.Payment()
+	if previous == nil {
+		return nil, protocol.Errorf(op, protocol.CodeStateConflict, 7, "command", "pool checkpoint is incomplete")
+	}
+	if err := ensureOwnership(workflow.publicKey[:], opening); err != nil {
+		return nil, err
+	}
+	engine, err := workflow.engineFor(opening)
+	if err != nil {
+		return nil, err
+	}
+	if err := engine.VerifyOpening(opening); err != nil {
+		return nil, fmt.Errorf("verify pool opening proof: %w", err)
+	}
+	openingLockDetails, err := pool.DeriveOpeningDetails(opening)
+	if err != nil {
+		return nil, err
+	}
+	if err := facts.CheckRefundNotExpired(protocol.RefundLockTime(openingLockDetails.RefundLockTime)); err != nil {
+		return nil, protocol.WrapClassified(err, op, 7, "refund_locktime")
+	}
+	localRequest := command.Request.Request()
+	unified, err := content.DecodeUnifiedContentRequest(localRequest.PaymentAuthorizationCBOR)
+	if err != nil {
+		return nil, err
+	}
+	if unified.PaymentAuthorization == nil {
+		return nil, protocol.Errorf(op, protocol.CodeStateConflict, 7, "payment_authorization", "request carries no payment authorization")
+	}
+	authorizationFields := unified.PaymentAuthorization
+	if previous.PaymentSequence+1 != authorizationFields.PaymentSequence {
+		return nil, staleSequenceErr(op)
+	}
+	if authorizationFields.SellerAmountAfterSatoshis != previous.SellerAmountSatoshis+command.Verified.AmountSatoshis {
+		return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 7, "seller_amount_after_satoshis", "seller amount does not match verified price")
+	}
+	updateInput := pool.PaymentUpdateInput{Opening: opening, Previous: previous, PaymentSequence: authorizationFields.PaymentSequence, SellerAmountAfterSatoshis: authorizationFields.SellerAmountAfterSatoshis, BuyerLocal: command.Pool.buyerLocal}
 	if err := engine.CheckPaymentCapacity(updateInput); err != nil {
 		return nil, err
 	}
@@ -440,19 +558,34 @@ func (workflow *workflow) VerifyDeliveryAndPreparePayment(ctx context.Context, f
 	if err := engine.VerifyBuyerPayment(unsigned, buyerSignature, opening); err != nil {
 		return nil, fmt.Errorf("verify buyer payment: %w", err)
 	}
+	refundTemplateTxID := pool.RefundTemplateTxID(bytes.Clone(authorizationFields.RefundTemplateTxID))
 	if unsigned == nil || unsigned.RefundTemplateTxID != refundTemplateTxID || unsigned.PaymentSequence <= previous.PaymentSequence {
 		return nil, staleSequenceErr(op)
 	}
-	update := &pool.PaymentUpdate{PaymentAuthorizationID: requestID, BuyerPaymentTransactionSignature: append([]byte(nil), buyerSignature...)}
+	update := &pool.PaymentUpdate{PaymentAuthorizationID: command.Verified.RequestID, BuyerPaymentTransactionSignature: append([]byte(nil), buyerSignature...)}
 	outbound, err := wire.EncodePaymentUpdate(update)
 	if err != nil {
 		return nil, err
 	}
-	verifiedPayloads := make([][]byte, len(payloads))
-	for index := range payloads {
-		verifiedPayloads[index] = append([]byte(nil), payloads[index]...)
+	return &paymentPreparationResult{Payloads: clonePayloads(command.Verified.Payloads), Outbound: outbound, NextCandidate: unsigned}, nil
+}
+
+// VerifyDeliveryAndPreparePayment 兼容包装：统一验货后仅当存在付款责任时
+// 生成 Kind 7。新调用方应改用 VerifyContent + PrepareDeliveryPayment 两步。
+func (workflow *workflow) VerifyDeliveryAndPreparePayment(ctx context.Context, facts protocol.Facts, command verifyDeliveryCommand) (*paymentPreparationResult, error) {
+	verified, err := workflow.VerifyContent(ctx, facts, verifyContentCommand{
+		Quote: command.Quote, Pool: command.Pool, Request: command.Request,
+		DeliveryRaw: command.DeliveryRaw, Seed: command.Seed,
+	})
+	if err != nil {
+		return nil, err
 	}
-	return &paymentPreparationResult{Payloads: verifiedPayloads, Outbound: outbound, NextCandidate: unsigned}, nil
+	if !verified.PaymentRequired {
+		return nil, protocol.Errorf("buyer.VerifyDeliveryAndPreparePayment", protocol.CodeStateConflict, 7, "payment_required", "zero-amount delivery has no payment responsibility")
+	}
+	return workflow.PrepareDeliveryPayment(ctx, facts, preparePaymentCommand{
+		Pool: command.Pool, Request: command.Request, Verified: verified,
+	})
 }
 
 // PrepareClose 从调用方选定的基准状态与目标金额构造未签名关闭 candidate 和

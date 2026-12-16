@@ -20,7 +20,9 @@ arbiter-public-keys = [* pubkey]
 ; 不是单块上限。
 content-hashes = [1*64 sha256]
 content-payloads = [1*64 payload]
-payload = bstr .size (1..262144)
+; 空 payload 仅允许作为空文件种子载荷（sha256("")），由后续哈希校验绑定；
+; 其余 payload 均为非空块。长度上限不变。
+payload = bstr .size (0..262144)
 
 ; 统一普通消息签名域：
 ; SignWireDocument(key, v, k, doc) =
@@ -86,9 +88,38 @@ kind-4-funding-transaction-delivery = [
   funding-transaction-raw: bstr,   ; 含资金交易自身所需交易签名
 ]
 
-; ============ Kind 5 · ContentRequest / PaymentAuthorization（Buyer → Seller）====
+; ============ Kind 5 · Unified ContentRequest（Buyer → Seller）====================
+;
+; 统一内容请求（四元）与历史付款授权（六元）双布局仅以数组长度判别（确定性、
+; 无 presence 猜测）。新请求必须使用四元布局；六元仅供既有证据恢复、关池与
+; 仲裁核验，禁止重新编码或再签。Kind 8 索赔必须携带付款授权（四元时第四项
+; 非空或六元），由 decoder 强制。
 
-payment-authorization = [
+payment-authorization-fields = [
+  refund-template-txid,
+  payment-sequence: uint .le 4294967294,
+  seller-amount-after-satoshis: uint,
+]
+
+; 第四项：正额批次为嵌套授权字段的 CBOR bstr；零额批次为空 bstr（长度 0），
+; 不得用 null CBOR 或零值占位数组替代。
+payment-authorization-cbor-value =
+    bstr .cbor payment-authorization-fields
+  / bstr .size 0
+
+content-request = [
+  file-quote-terms-id,
+  content-hashes-cbor: bstr .cbor content-hashes,
+  delivery-deadline-unix-seconds: int,
+  payment-authorization-cbor: payment-authorization-cbor-value,
+]
+
+; Kind 5 与 Kind 8 内嵌请求的 CBOR 值：新四元布局或历史六元布局，二选一。
+content-request-cbor-value =
+    bstr .cbor content-request
+  / bstr .cbor legacy-payment-authorization
+
+legacy-payment-authorization = [
   file-quote-terms-id,
   refund-template-txid,
   payment-sequence: uint .le 4294967294,
@@ -97,19 +128,19 @@ payment-authorization = [
   delivery-deadline-unix-seconds: int,
 ]
 
-payment-authorization-id = sha256 ; SHA-256(exact payment authorization cbor)
+content-request-id = sha256 ; SHA-256(exact content request cbor)
 
 kind-5-content-request = [
   wire-version,
   5,
-  payment-authorization-cbor: bstr .cbor payment-authorization,
-  buyer-payment-authorization-signature: signature, ; SignWireDocument(1, 5, ...)
+  content-request-cbor: content-request-cbor-value,
+  buyer-content-request-signature: signature, ; SignWireDocument(1, 5, ...)
 ]
 
 ; ============ Kind 6 · ContentDelivery（Seller → Buyer）============
 
 content-delivery = [
-  payment-authorization-id,
+  content-request-id,
 ]
 
 kind-6-content-delivery = [
@@ -125,7 +156,7 @@ kind-6-content-delivery = [
 kind-7-payment-update = [
   wire-version,
   7,
-  payment-authorization-id,        ; 内容寻址查找键
+  content-request-id,              ; 内容寻址查找键（旧报文同值兼容）
   buyer-payment-transaction-signature: signature, ; 本地重建状态交易 sighash
 ]
 
@@ -135,8 +166,8 @@ arbitration-claim = [
   pool-output-satoshis: uint,
   pool-output-locking-script: bstr .size 105,
   refund-template-raw: bstr,
-  payment-authorization-cbor: bstr .cbor payment-authorization,
-  buyer-payment-authorization-signature: signature,
+  content-request-cbor: content-request-cbor-value,
+  buyer-content-request-signature: signature,
 ]
 
 arbitration-claim-id = sha256     ; SHA-256(exact claim cbor)
@@ -277,3 +308,5 @@ bitfs-wire-message =
 ; 6. exact byte slice 在 API 边界深拷贝；
 ; 7. hash/ID 使用不同的 Go named type，禁止把任意 [32]byte 静默互换；
 ; 8. 新版本必须使用新 WireVersion；同一版本内禁止兼容 decoder 或 presence guessing。
+;    例外：Kind 5 双布局仅以数组长度（4/6）确定性判别，属于同一规范内的
+;    显式 union，不是 presence 猜测；旧六元只读不写。

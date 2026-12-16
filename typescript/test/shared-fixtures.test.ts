@@ -15,7 +15,7 @@ import {
   contentHashesPriceSatoshis, createArbitrationRequest, createArbitrationResponse, createContentDelivery,
   createContentRequest, createContentRetrievalAvailable, createContentRetrievalRequest,
   createContentRetrievalUnavailable, createFileQuote, createSellerQuote, decodeContentPayloads,
-  decodeFileQuoteTerms, decodePaymentAuthorization, encodeFundingTransactionDelivery, encodePaymentUpdate,
+  decodeFileQuoteTerms, decodeNormalizedPaymentAuthorization, encodeFundingTransactionDelivery, encodePaymentAuthorization, encodePaymentUpdate,
   encodePoolCloseRequest, encodePoolCloseResponse,
   encodeRefundPresignRequest, encodeRefundPresignResponse, forkIDAllDigest, forkIDAllPreimage,
   generateRetrievalNonce, inspectSellerDeliveryRequest, MultisigPoolEngine, newRetrievalNonce, parse, parseUnsignedPayment, parseArbitratedPoolLockingScript,
@@ -550,16 +550,20 @@ describe('Go 与 TypeScript 共享 wire 真值', () => {
     }
     const payloads = (raw: Uint8Array): Uint8Array[] => child(raw) as Uint8Array[]
 
+    // wire_manifest 冻结真值仍是旧六元布局（历史证据字节）；用旧编码重构保持字节等价。
+    // 新四元统一布局由 role-v1.json 真值覆盖（prepareBuyerContentRequest 路径）。
     const kind5Outer = outerOf('content_request'); const authorization = child(kind5Outer[2] as Uint8Array)
     const hashes = child(authorization[4] as Uint8Array) as Uint8Array[]
-    expect((await createContentRequest(new TestSigner(0x44), {
+    const legacyDocument = encodePaymentAuthorization({
       fileQuoteTermsID: authorization[0] as Uint8Array,
       refundTemplateTxID: authorization[1] as Uint8Array,
       paymentSequence: Number(authorization[2]),
       sellerAmountAfterSatoshis: authorization[3] as bigint,
       contentHashes: hashes,
       deliveryDeadlineUnixSeconds: authorization[5] as bigint
-    })).bytes()).toEqual(hex(entry('content_request').exact_hex))
+    })
+    const legacySignature = await signWireDocument(new TestSigner(0x44), 5, legacyDocument)
+    expect(encodeCanonical([1n, 5n, legacyDocument, legacySignature])).toEqual(hex(entry('content_request').exact_hex))
 
     const kind6Outer = outerOf('content_delivery'); const delivery = child(kind6Outer[2] as Uint8Array)
     expect((await createContentDelivery(new TestSigner(0x22), delivery[0] as Uint8Array, payloads(kind6Outer[4] as Uint8Array))).bytes()).toEqual(hex(entry('content_delivery').exact_hex))
@@ -586,7 +590,7 @@ describe('角色纯函数跨语言真值（fixtures/role-v1.json）', () => {
     const funded = await verifySellerFunding(kind4, { rawKind2: kind2, rawKind3: kind3 })
     const input = { quoteRaw: kind1, pool: funded.pool, requestRaw: kind5 }
     const summary = await inspectSellerDeliveryRequest(roleFacts, input)
-    const authorization = decodePaymentAuthorization(outer(kind5)[2] as Uint8Array)
+    const authorization = decodeNormalizedPaymentAuthorization(outer(kind5)[2] as Uint8Array)
 
     expect(toHex(summary.paymentAuthorizationID)).toBe(roleFixture.buyer_request_kind5.authorization_id)
     expect(summary.paymentSequence).toBe(authorization.paymentSequence)
@@ -906,10 +910,10 @@ describe('角色纯函数跨语言真值（fixtures/role-v1.json）', () => {
           break
         case 'delivery_deadline_beyond_quote': {
           const baseline = outer(outer(kind5)[2] as Uint8Array)
-          const document = encodeCanonical([baseline[0]!, baseline[1]!, baseline[2]!, baseline[3]!, baseline[4]!, 2000000001n])
+          const document = encodeCanonical([baseline[0]!, baseline[1]!, 2000000001n, baseline[3]!])
           const signature = await signWireDocument(buyer, 5, document)
           await expect(verifyContentRequestEvidence({ paymentAuthorizationCBOR: document, buyerPaymentAuthorizationSignature: signature }, quote, opening)).resolves.toBeDefined()
-          expect(() => checkContentRequestTiming(decodePaymentAuthorization(document), quoteTerms(), BigInt(roleFixture.facts_now_unix_seconds))).toThrowError(expect.objectContaining({ code: vector.error_code }))
+          expect(() => checkContentRequestTiming(decodeNormalizedPaymentAuthorization(document), quoteTerms(), BigInt(roleFixture.facts_now_unix_seconds))).toThrowError(expect.objectContaining({ code: vector.error_code }))
           break
         }
         case 'payload_last_byte_flip': {

@@ -90,13 +90,38 @@ function validateQuote (raw: Uint8Array): void {
   if (typeof value[7] !== 'string' || sanitizeRecommendedFilename(value[7]) !== value[7]) malformed(1, 'recommended_filename', '推荐文件名尚未按协议 sanitize')
 }
 
-function validateAuthorization (raw: Uint8Array): { paymentSequence: bigint, sellerAmountAfterSatoshis: bigint } {
-  const value = child(raw, 5, 'payment_authorization_cbor', 6)
-  const quoteID = hash(value[0], 5, 'file_quote_terms_id'); const templateID = hash(value[1], 5, 'refund_template_txid')
-  if (allZero(quoteID) || allZero(templateID)) malformed(5, 'identifier', '协议 ID 禁止全零哨兵')
-  const sequence = uint(value[2], 5, 'payment_sequence'); if (sequence < 1n || sequence > 4294967294n) invalid(5, 'payment_sequence', '付款序号必须为 1..4294967294')
-  const sellerAmount = uint(value[3], 5, 'seller_amount_after_satoshis'); validateHashes(bytes(value[4], 5, 'content_hashes_cbor')); if (integer(value[5], 5, 'delivery_deadline') <= 0n) invalid(5, 'delivery_deadline', '交付截止时间必须为正 Unix 秒')
-  return { paymentSequence: sequence, sellerAmountAfterSatoshis: sellerAmount }
+/**
+ * Kind 5 内层双布局校验：六元为旧付款授权布局（仅历史证据），四元为统一内容
+ * 请求布局（第四项为空字节串表示无付款授权，否则为三元授权子文档字节串）。
+ * 四元布局始终返回 paymentSequence/sellerAmountAfterSatoshis 为 undefined
+ * 表示无授权——是否为零额请求由协议步骤按实际批次金额判定，wire 层不猜测。
+ */
+function validateAuthorization (raw: Uint8Array): { paymentSequence?: bigint, sellerAmountAfterSatoshis?: bigint } {
+  const decoded = decodeCanonical(raw, 'payment_authorization_cbor')
+  if (!Array.isArray(decoded)) malformed(5, 'payment_authorization_cbor', '付款授权必须是 CBOR 数组')
+  const value = decoded as CBORValue[]
+  if (value.length === 6) {
+    const quoteID = hash(value[0], 5, 'file_quote_terms_id'); const templateID = hash(value[1], 5, 'refund_template_txid')
+    if (allZero(quoteID) || allZero(templateID)) malformed(5, 'identifier', '协议 ID 禁止全零哨兵')
+    const sequence = uint(value[2], 5, 'payment_sequence'); if (sequence < 1n || sequence > 4294967294n) invalid(5, 'payment_sequence', '付款序号必须为 1..4294967294')
+    const sellerAmount = uint(value[3], 5, 'seller_amount_after_satoshis'); validateHashes(bytes(value[4], 5, 'content_hashes_cbor')); if (integer(value[5], 5, 'delivery_deadline') <= 0n) invalid(5, 'delivery_deadline', '交付截止时间必须为正 Unix 秒')
+    return { paymentSequence: sequence, sellerAmountAfterSatoshis: sellerAmount }
+  }
+  if (value.length === 4) {
+    const quoteID = hash(value[0], 5, 'file_quote_terms_id')
+    if (allZero(quoteID)) malformed(5, 'identifier', '协议 ID 禁止全零哨兵')
+    validateHashes(bytes(value[1], 5, 'content_hashes_cbor'))
+    if (integer(value[2], 5, 'delivery_deadline') <= 0n) invalid(5, 'delivery_deadline', '交付截止时间必须为正 Unix 秒')
+    const authorizationRaw = bytes(value[3], 5, 'payment_authorization_cbor')
+    if (authorizationRaw.byteLength === 0) return {}
+    const authorization = child(authorizationRaw, 5, 'payment_authorization_cbor', 3)
+    const templateID = hash(authorization[0], 5, 'refund_template_txid')
+    if (allZero(templateID)) malformed(5, 'identifier', '协议 ID 禁止全零哨兵')
+    const sequence = uint(authorization[1], 5, 'payment_sequence'); if (sequence < 1n || sequence > 4294967294n) invalid(5, 'payment_sequence', '付款序号必须为 1..4294967294')
+    const sellerAmount = uint(authorization[2], 5, 'seller_amount_after_satoshis')
+    return { paymentSequence: sequence, sellerAmountAfterSatoshis: sellerAmount }
+  }
+  return malformed(5, 'payment_authorization_cbor', '付款授权数组长度必须是 4 或 6')
 }
 
 function validateDelivery (raw: Uint8Array): void { const value = child(raw, 6, 'content_delivery_cbor', 1); nonzeroHash(value[0], 6, 'payment_authorization_id') }
@@ -110,6 +135,7 @@ function validateClaim (raw: Uint8Array): void {
   const authorizationRaw = bytes(value[3], 8, 'payment_authorization_cbor')
   if (authorizationRaw.byteLength > 16384) malformed(8, 'payment_authorization_cbor', '付款授权超过 16384 bytes')
   const authorization = validateAuthorization(authorizationRaw)
+  if (authorization.paymentSequence === undefined || authorization.sellerAmountAfterSatoshis === undefined) invalid(8, 'payment_authorization_cbor', '仲裁索赔必须携带付款授权')
   const buyerSignature = signature(value[4], 8, 'buyer_authorization_signature')
   const keys = validateArbitrationClaimStructure({ poolOutputSatoshis, poolOutputLockingScript: lockingScript, refundTemplateRaw, paymentSequence: authorization.paymentSequence, sellerAmountAfterSatoshis: authorization.sellerAmountAfterSatoshis })
   try { verifyWireDocument(keys.buyerPublicKey, 5, authorizationRaw, buyerSignature) } catch (error) {
@@ -136,8 +162,8 @@ function validateRetrievalResponse (value: CBORValue[]): void {
   } else malformed(11, 'result', '未知 retrieval result 分支')
 }
 
-function validateHashes (raw: Uint8Array): void { const values = array(decodeCanonical(raw, 'content_hashes_cbor'), 5, 'content_hashes_cbor'); if (values.length < 1 || values.length > MAX_CONTENT_BATCH_ITEMS) malformed(5, 'content_hashes_cbor', '内容哈希数量必须为 1..64'); const seen = new Set<string>(); for (const value of values) { const encoded = toHex(hash(value, 5, 'content_hash')); if (seen.has(encoded)) malformed(5, 'content_hash', '内容哈希不能重复'); seen.add(encoded) } }
-function validatePayloads (raw: Uint8Array, kind: number): void { const values = array(decodeCanonical(raw, 'content_payloads_cbor'), kind, 'content_payloads_cbor'); if (values.length < 1 || values.length > MAX_CONTENT_BATCH_ITEMS) malformed(kind, 'content_payloads_cbor', 'payload 数量必须为 1..64'); for (const value of values) { const payload = nonempty(value, kind, 'content_payload'); if (payload.length > MAX_CONTENT_PAYLOAD_BYTES) malformed(kind, 'content_payload', '单块超过 262144 bytes') } }
+function validateHashes (raw: Uint8Array, kind = 5): void { const values = array(decodeCanonical(raw, 'content_hashes_cbor'), kind, 'content_hashes_cbor'); if (values.length < 1 || values.length > MAX_CONTENT_BATCH_ITEMS) malformed(kind, 'content_hashes_cbor', '内容哈希数量必须为 1..64'); const seen = new Set<string>(); for (const value of values) { const encoded = toHex(hash(value, kind, 'content_hash')); if (seen.has(encoded)) malformed(kind, 'content_hash', '内容哈希不能重复'); seen.add(encoded) } }
+function validatePayloads (raw: Uint8Array, kind: number): void { const values = array(decodeCanonical(raw, 'content_payloads_cbor'), kind, 'content_payloads_cbor'); if (values.length < 1 || values.length > MAX_CONTENT_BATCH_ITEMS) malformed(kind, 'content_payloads_cbor', 'payload 数量必须为 1..64'); for (const value of values) { const payload = bytes(value, kind, 'content_payload'); if (payload.length > MAX_CONTENT_PAYLOAD_BYTES) malformed(kind, 'content_payload', '单块超过 262144 bytes') } }
 function child (raw: Uint8Array, kind: number, field: string, length: number): CBORValue[] { const value = array(decodeCanonical(raw, field), kind, field); exact(value, length, kind); return value }
 function array (value: CBORValue, kind: number, field: string): CBORValue[] { if (!Array.isArray(value)) malformed(kind, field, '字段必须是 CBOR array'); return value }
 function uint (value: CBORValue | undefined, kind: number, field: string): bigint { if (typeof value !== 'bigint' || value < 0n) malformed(kind, field, '字段必须是 CBOR uint'); return value }

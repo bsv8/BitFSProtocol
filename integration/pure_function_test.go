@@ -193,7 +193,7 @@ func TestPureFunctionBoundaryRejectsBeforeSigning(t *testing.T) {
 	// 买方交付验收：payload 被篡改 → 拒绝且买方 Signer 调用 0 次。
 	_, _, err = buyer.VerifyDelivery(ctx, facts, buyer.VerifyDeliveryInput{
 		Authorization: authorization,
-		Pool:          buyerPool,
+		Pool:          &buyerPool,
 		DeliveryRaw:   tamperKind6Payload(t, kind6),
 		Seed:          seed,
 	}, buyerSigner)
@@ -208,7 +208,7 @@ func TestPureFunctionBoundaryRejectsBeforeSigning(t *testing.T) {
 	expiredFacts := protocol.Facts{Now: time.Unix(int64(view.ExpiryLockTime), 0).UTC(), BlockHeight: protocol.BlockHeight(view.FactsBlockHeight)}
 	_, _, err = seller.PrepareDelivery(ctx, expiredFacts, seller.DeliveryInput{
 		QuoteRaw:        kind1,
-		Pool:            sellerPool,
+		Pool:            &sellerPool,
 		RequestRaw:      kind5,
 		ContentPayloads: [][]byte{seed},
 		Seed:            seed,
@@ -223,7 +223,7 @@ func TestPureFunctionBoundaryRejectsBeforeSigning(t *testing.T) {
 	// 买方内容请求：交付截止晚于报价失效 → invalid_evidence 且 Signer 0 次。
 	_, _, err = buyer.PrepareContentRequest(ctx, facts, buyer.RequestContentInput{
 		QuoteRaw:         kind1,
-		Pool:             buyerPool,
+		Pool:             &buyerPool,
 		ContentHashes:    [][]byte{seedHash},
 		DeliveryDeadline: content.UnixSeconds(2000000001),
 		Seed:             seed,

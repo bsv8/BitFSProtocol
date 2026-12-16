@@ -239,9 +239,10 @@ func (w *Workflow) DeliverContent(ctx context.Context, facts protocol.Facts, com
 	if err != nil {
 		return nil, err
 	}
+	poolEvidence := command.Pool.evidence()
 	outbound, evidence, err := realseller.PrepareDelivery(ctx, facts, realseller.DeliveryInput{
 		QuoteRaw:        quoteArtifact.Bytes(),
-		Pool:            command.Pool.evidence(),
+		Pool:            &poolEvidence,
 		RequestRaw:      command.RequestRaw,
 		ContentPayloads: command.ContentPayloads,
 		Seed:            command.Seed,
@@ -590,7 +591,7 @@ func deliveryCheckpointFrom(rawKind5 []byte) (*DeliveryCheckpoint, error) {
 	if err != nil {
 		return nil, err
 	}
-	terms, err := content.DecodePaymentAuthorization(request.PaymentAuthorizationCBOR)
+	terms, err := content.DecodeNormalizedPaymentAuthorization(request.PaymentAuthorizationCBOR)
 	if err != nil {
 		return nil, err
 	}

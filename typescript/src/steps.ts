@@ -7,8 +7,9 @@ import {
   checkContentRequestTiming,
   contentHashesPriceSatoshis,
   decodeContentHashes,
+  decodeContentRequest,
   decodeContentPayloads,
-  decodePaymentAuthorization,
+  decodeNormalizedPaymentAuthorization,
   sanitizeRecommendedFilename,
   validateFileQuoteTerms,
   validateContentBatch,
@@ -20,6 +21,7 @@ import {
   verifySignedContentRequestForOpening,
   type SignedContentRequest,
   type SignedFileQuote,
+  type UnifiedContentRequest,
   type VerifiedQuote
 } from './content.js'
 import type {
@@ -200,38 +202,104 @@ export async function verifySellerFunding (rawKind4: Uint8Array, opening: Seller
   }
 }
 
-interface SellerDeliveryPreflight {
-  authorization: PaymentAuthorization
+interface UnifiedContentPreflight {
+  request: UnifiedContentRequest
+  contentRequestId: Uint8Array
   quoteTerms: FileQuoteTerms
   contentHashes: Uint8Array[]
-  authorizationID: Uint8Array
-  refundTemplateTxID: Uint8Array
-  expectedPrice: bigint
+  amountSatoshis: bigint
+  paymentRequired: boolean
+  /** 规范化付款授权对象（带授权时存在；旧布局即原始六元授权）。 */
+  authorization?: PaymentAuthorization
+  checkpoint?: PoolCheckpoint
+  expectedPrice?: bigint
 }
 
-/** Inspect 与 Prepare 共用的无 payload 门禁，避免两入口的证据校验发生漂移。 */
-async function preflightSellerDelivery (facts: Readonly<PureFunctionFacts>, quote: SignedFileQuote, checkpoint: PoolCheckpoint, rawKind5: Uint8Array): Promise<SellerDeliveryPreflight> {
+/**
+ * Inspect 与 Prepare 共用的统一 Kind 5 无 payload 门禁，避免各入口证据校验漂移：
+ * 报价验签与条款引用、买方签名、时序、批次上限均统一执行；按签名报价与已验证
+ * seed 独立计算本批金额——金额为零必须无付款授权，金额大于零必须携带与池状态
+ * 一致的授权。六元旧布局恒带授权，仅用于历史证据恢复，仍走完整池校验。
+ * checkpointOf 仅在请求带授权时被调用（懒加载），零额路径不触达任何池证据。
+ */
+async function preflightUnifiedContentRequest (
+  facts: Readonly<PureFunctionFacts>,
+  quote: SignedFileQuote,
+  rawKind5: Uint8Array,
+  seed: Uint8Array | undefined,
+  checkpointOf: (() => Promise<PoolCheckpoint>) | undefined
+): Promise<UnifiedContentPreflight> {
   const now = requireNow(facts)
+  const request = decodeKind5Request(rawKind5)
+  const inner = request.paymentAuthorizationCBOR
+  const unified = decodeContentRequest(inner)
+  const verifiedQuote = verifyQuoteEvidence(quote)
+  const quoteTerms = verifiedQuote.terms
+  if (!equal(unified.fileQuoteTermsID, verifiedQuote.termsID)) throw new WireError('invalid_evidence', 5, 'file_quote_terms_id', '内容请求未引用给定报价')
+  verifyWireDocument(quoteTerms.buyerPublicKey, 5, inner, request.buyerPaymentAuthorizationSignature)
+  validateContentBatch(quoteTerms, unified.contentHashes)
+  if (!(now < quoteTerms.quoteExpiresAtUnixSeconds)) throw new WireError('expired', 5, 'quote_expires_at_unix_seconds', '报价已经失效')
+  if (!(now < unified.deliveryDeadlineUnixSeconds)) throw new WireError('expired', 5, 'delivery_deadline_unix_seconds', '交付截止时间已过')
+  if (unified.deliveryDeadlineUnixSeconds > quoteTerms.quoteExpiresAtUnixSeconds) throw new WireError('invalid_evidence', 5, 'delivery_deadline_unix_seconds', '交付截止时间超过报价失效时间')
+  const contentHashes = decodeValidatedHashes(unified.contentHashes)
+  // 带授权请求的金额在预检时可先由授权增量确定；无 seed 且含块时延迟到
+  // Prepare/Verify（持 payload 与 seed）校验，避免预检误拒合法旧请求。
+  const batchHasBlocks = contentHashes.some((hash) => !equal(hash, quoteTerms.seedHash))
+  const amountSatoshis = (seed !== undefined && seed.byteLength > 0) || !batchHasBlocks || !unified.paymentAuthorization
+    ? await contentHashesPriceSatoshis(quoteTerms, contentHashes, seed)
+    : -1n
+  const contentRequestId = sha256(inner)
+  if (!unified.paymentAuthorization) {
+    if (amountSatoshis !== 0n) throw new WireError('invalid_evidence', 5, 'price', '正额请求缺少付款授权')
+    return { request: unified, contentRequestId, quoteTerms, contentHashes, amountSatoshis, paymentRequired: false }
+  }
+  if (!unified.legacy && amountSatoshis === 0n) throw new WireError('invalid_evidence', 5, 'price', '零额请求不得携带付款授权')
+  if (!checkpointOf) throw new WireError('state_conflict', 5, 'payment_authorization', '带付款授权的请求缺少费用池证据')
+  const checkpoint = await checkpointOf()
   const opening = checkpoint.opening
   const previous = checkpoint.payment
   const details = await deriveOpeningDetails(opening)
   checkRefundNotExpired(facts, details.refundLockTime)
-  const request = decodeKind5Request(rawKind5)
-  const { authorization, quoteTerms } = await verifyContentRequestEvidence(request, quote, opening)
-  validateContentBatch(quoteTerms, authorization.contentHashes)
-  checkContentRequestTiming(authorization, quoteTerms, now)
-  if (!equal(previous.refundTemplateTxId, details.refundTemplateTxId) || previous.paymentSequence + 1 !== authorization.paymentSequence) throw new WireError('state_conflict', 0, 'payment_sequence', '付款序号不是上一状态加一')
+  const authorizationFields = unified.paymentAuthorization
+  if (!equal(authorizationFields.refundTemplateTxID, details.refundTemplateTxId)) throw new WireError('invalid_evidence', 5, 'refund_template_txid', '内容请求未绑定开池证明')
+  if (!equal(opening.buyerPublicKey, quoteTerms.buyerPublicKey) || !equal(opening.sellerPublicKey, quote.sellerPublicKey)) throw new WireError('invalid_evidence', 5, 'participant_public_keys', '内容请求参与方与报价不一致')
+  if (!verifiedQuote.allowsArbiter(opening.arbiterPublicKey)) throw new WireError('invalid_evidence', 5, 'supported_arbiter_public_keys', '开池仲裁方不在报价白名单内')
+  if (!equal(previous.refundTemplateTxId, details.refundTemplateTxId) || previous.paymentSequence + 1 !== authorizationFields.paymentSequence) throw new WireError('state_conflict', 0, 'payment_sequence', '付款序号不是上一状态加一')
   if (checkpoint.buyerLocal !== true) await verifyAcceptedPayment(previous, opening)
-  if (authorization.sellerAmountAfterSatoshis < previous.sellerAmountSatoshis) throw new WireError('invalid_evidence', 6, 'seller_amount_after_satoshis', '授权金额不能倒退')
-  await checkPaymentCapacity(opening, previous, authorization.paymentSequence, authorization.sellerAmountAfterSatoshis)
-  const contentHashes = decodeValidatedHashes(authorization.contentHashes)
+  if (authorizationFields.sellerAmountAfterSatoshis < previous.sellerAmountSatoshis) throw new WireError('invalid_evidence', 6, 'seller_amount_after_satoshis', '授权金额不能倒退')
+  await checkPaymentCapacity(opening, previous, authorizationFields.paymentSequence, authorizationFields.sellerAmountAfterSatoshis)
+  const expectedPrice = authorizationFields.sellerAmountAfterSatoshis - previous.sellerAmountSatoshis
+  if (amountSatoshis >= 0n && amountSatoshis !== expectedPrice) throw new WireError('invalid_evidence', 6, 'seller_amount_after_satoshis', '授权金额与已验证内容价格不一致')
+  const authorization: PaymentAuthorization = unified.legacyAuthorization ?? {
+    fileQuoteTermsID: copyBytes(unified.fileQuoteTermsID),
+    refundTemplateTxID: copyBytes(authorizationFields.refundTemplateTxID),
+    paymentSequence: authorizationFields.paymentSequence,
+    sellerAmountAfterSatoshis: authorizationFields.sellerAmountAfterSatoshis,
+    contentHashes: contentHashes.map(copyBytes),
+    deliveryDeadlineUnixSeconds: unified.deliveryDeadlineUnixSeconds
+  }
   return {
-    authorization,
-    quoteTerms,
-    contentHashes,
-    authorizationID: sha256(request.paymentAuthorizationCBOR),
-    refundTemplateTxID: new Uint8Array(details.refundTemplateTxId),
-    expectedPrice: authorization.sellerAmountAfterSatoshis - previous.sellerAmountSatoshis
+    request: unified, contentRequestId, quoteTerms, contentHashes,
+    amountSatoshis: amountSatoshis >= 0n ? amountSatoshis : expectedPrice,
+    paymentRequired: true, authorization, checkpoint, expectedPrice
+  }
+}
+
+function deliverySummaryFromPreflight (preflight: UnifiedContentPreflight): DeliveryRequestSummary {
+  const authorization = preflight.authorization
+  return {
+    contentRequestId: copyBytes(preflight.contentRequestId),
+    paymentAuthorizationID: copyBytes(preflight.contentRequestId),
+    fileQuoteTermsID: copyBytes(preflight.request.fileQuoteTermsID),
+    ...(authorization === undefined ? {} : {
+      refundTemplateTxID: copyBytes(authorization.refundTemplateTxID),
+      paymentSequence: authorization.paymentSequence,
+      sellerAmountAfterSatoshis: authorization.sellerAmountAfterSatoshis
+    }),
+    amountSatoshis: preflight.amountSatoshis,
+    paymentRequired: preflight.paymentRequired,
+    deliveryDeadlineUnixSeconds: preflight.request.deliveryDeadlineUnixSeconds,
+    contentHashes: preflight.contentHashes.map(copyBytes)
   }
 }
 
@@ -248,7 +316,7 @@ export function inspectFileQuoteReference (rawKind1: Uint8Array): Uint8Array {
 
 /** 只提取池/授权的确定性寻址引用，不代表角色签名、金额或状态已验收。
  * 应用定位本地证据后，仍须调用对应买方/卖方步骤完成验证。 */
-export function inspectPoolArtifactReference (raw: Uint8Array): { refundTemplateTxID?: Uint8Array, paymentAuthorizationID?: Uint8Array, buyerPublicKey?: Uint8Array, sellerPublicKey?: Uint8Array } {
+export function inspectPoolArtifactReference (raw: Uint8Array): { refundTemplateTxID?: Uint8Array, paymentAuthorizationID?: Uint8Array, contentRequestId?: Uint8Array, freeRequestID?: Uint8Array, buyerPublicKey?: Uint8Array, sellerPublicKey?: Uint8Array } {
   switch (parse(raw).kind) {
     case 2: {
       const request = decodeKind2Request(raw)
@@ -258,10 +326,20 @@ export function inspectPoolArtifactReference (raw: Uint8Array): { refundTemplate
     case 4: return { refundTemplateTxID: decodeKind4Delivery(raw).refundTemplateTxId }
     case 5: {
       const reference = inspectContentRequestReference(raw)
-      return { refundTemplateTxID: reference.refundTemplateTxID, paymentAuthorizationID: reference.paymentAuthorizationID }
+      return {
+        contentRequestId: reference.contentRequestId,
+        paymentAuthorizationID: reference.contentRequestId,
+        ...(reference.refundTemplateTxID === undefined ? {} : { refundTemplateTxID: reference.refundTemplateTxID })
+      }
     }
-    case 6: return { paymentAuthorizationID: decodeContentDeliveryDocument(decodeKind6Delivery(raw).contentDeliveryCBOR) }
-    case 7: return { paymentAuthorizationID: decodeKind7Update(raw).paymentAuthorizationId }
+    case 6: {
+      const contentRequestId = decodeContentDeliveryDocument(decodeKind6Delivery(raw).contentDeliveryCBOR)
+      return { contentRequestId, paymentAuthorizationID: contentRequestId }
+    }
+    case 7: {
+      const contentRequestId = decodeKind7Update(raw).paymentAuthorizationId
+      return { contentRequestId, paymentAuthorizationID: contentRequestId }
+    }
     case 12: return { refundTemplateTxID: decodePoolCloseRequest(raw).refundTemplateTxID }
     case 13: return { refundTemplateTxID: decodePoolCloseResponse(raw).refundTemplateTxID }
     default: throw new WireError('unsupported_kind', parse(raw).kind, 'pool_reference', '该报文没有池或付款授权引用')
@@ -271,14 +349,16 @@ export function inspectPoolArtifactReference (raw: Uint8Array): { refundTemplate
 /** 仅解析 Kind 5 的证据引用用于路由，不验证签名或购买资格。
  * 定位证据后仍须调用 inspectSellerDeliveryRequest 完成全部验证。 */
 export function inspectContentRequestReference (rawKind5: Uint8Array): {
-  fileQuoteTermsID: Uint8Array, refundTemplateTxID: Uint8Array, paymentAuthorizationID: Uint8Array
+  fileQuoteTermsID: Uint8Array, refundTemplateTxID?: Uint8Array, contentRequestId: Uint8Array, paymentAuthorizationID: Uint8Array
 } {
   const request = decodeKind5Request(rawKind5)
-  const authorization = decodePaymentAuthorization(request.paymentAuthorizationCBOR)
+  const unified = decodeContentRequest(request.paymentAuthorizationCBOR)
+  const contentRequestId = sha256(request.paymentAuthorizationCBOR)
   return {
-    fileQuoteTermsID: copyBytes(authorization.fileQuoteTermsID),
-    refundTemplateTxID: copyBytes(authorization.refundTemplateTxID),
-    paymentAuthorizationID: sha256(request.paymentAuthorizationCBOR),
+    fileQuoteTermsID: copyBytes(unified.fileQuoteTermsID),
+    ...(unified.paymentAuthorization === undefined ? {} : { refundTemplateTxID: copyBytes(unified.paymentAuthorization.refundTemplateTxID) }),
+    contentRequestId,
+    paymentAuthorizationID: contentRequestId,
   }
 }
 
@@ -289,32 +369,20 @@ export function inspectContentRequestReference (rawKind5: Uint8Array): {
  */
 export async function inspectSellerDeliveryRequest (facts: Readonly<PureFunctionFacts>, input: InspectDeliveryRequestInput): Promise<DeliveryRequestSummary> {
   const signedQuote = decodeKind1Quote(input.quoteRaw)
-  const checkpoint = await sellerPoolCheckpoint(input.pool)
-  const preflight = await preflightSellerDelivery(facts, signedQuote, checkpoint, input.requestRaw)
-  return {
-    paymentAuthorizationID: copyBytes(preflight.authorizationID),
-    fileQuoteTermsID: copyBytes(preflight.authorization.fileQuoteTermsID),
-    refundTemplateTxID: copyBytes(preflight.refundTemplateTxID),
-    paymentSequence: preflight.authorization.paymentSequence,
-    sellerAmountAfterSatoshis: preflight.authorization.sellerAmountAfterSatoshis,
-    deliveryDeadlineUnixSeconds: preflight.authorization.deliveryDeadlineUnixSeconds,
-    contentHashes: preflight.contentHashes.map(copyBytes)
-  }
+  const preflight = await preflightUnifiedContentRequest(
+    facts, signedQuote, input.requestRaw, input.seed,
+    input.pool === undefined ? undefined : () => sellerPoolCheckpoint(input.pool!)
+  )
+  return deliverySummaryFromPreflight(preflight)
 }
 
 /** 买方预检自己的 Kind 5；支持已验证的本地 Kind 5/7 基准状态。 */
-export async function inspectBuyerContentRequest (facts: Readonly<PureFunctionFacts>, input: { quoteRaw: Uint8Array, pool: BuyerPoolEvidence, requestRaw: Uint8Array }): Promise<DeliveryRequestSummary> {
-  const checkpoint = await buyerPoolCheckpoint(input.pool)
-  const preflight = await preflightSellerDelivery(facts, decodeKind1Quote(input.quoteRaw), checkpoint, input.requestRaw)
-  return {
-    paymentAuthorizationID: copyBytes(preflight.authorizationID),
-    fileQuoteTermsID: copyBytes(preflight.authorization.fileQuoteTermsID),
-    refundTemplateTxID: copyBytes(preflight.refundTemplateTxID),
-    paymentSequence: preflight.authorization.paymentSequence,
-    sellerAmountAfterSatoshis: preflight.authorization.sellerAmountAfterSatoshis,
-    deliveryDeadlineUnixSeconds: preflight.authorization.deliveryDeadlineUnixSeconds,
-    contentHashes: preflight.contentHashes.map(copyBytes)
-  }
+export async function inspectBuyerContentRequest (facts: Readonly<PureFunctionFacts>, input: { quoteRaw: Uint8Array, pool?: BuyerPoolEvidence, requestRaw: Uint8Array, seed?: Uint8Array }): Promise<DeliveryRequestSummary> {
+  const preflight = await preflightUnifiedContentRequest(
+    facts, decodeKind1Quote(input.quoteRaw), input.requestRaw, input.seed,
+    input.pool === undefined ? undefined : () => buyerPoolCheckpoint(input.pool!)
+  )
+  return deliverySummaryFromPreflight(preflight)
 }
 
 /** 验证所给状态后提取序号和累计金额；不证明状态最新或日志连续。 */
@@ -332,15 +400,21 @@ export async function prepareSellerDelivery (facts: Readonly<PureFunctionFacts>,
   bitfsDebug('BitFSProtocol', 'seller.delivery.prepare', () => ({ facts }))
   const bound = bindSigner(signer, 'seller_signer')
   const signedQuote = decodeKind1Quote(input.quoteRaw)
-  const checkpoint = await sellerPoolCheckpoint(input.pool)
-  const opening = checkpoint.opening
-  const previous = checkpoint.payment
-  if (!equal(bound.publicKey(), opening.sellerPublicKey)) throw new WireError('unauthorized', 0, 'seller_public_key', 'Signer 与开池卖方不一致')
-  const preflight = await preflightSellerDelivery(facts, signedQuote, checkpoint, input.requestRaw)
+  if (!equal(bound.publicKey(), signedQuote.sellerPublicKey)) throw new WireError('unauthorized', 0, 'seller_public_key', 'Signer 与报价卖方不一致')
+  const preflight = await preflightUnifiedContentRequest(
+    facts, signedQuote, input.requestRaw, input.seed,
+    input.pool === undefined ? undefined : () => sellerPoolCheckpoint(input.pool!)
+  )
+  if (preflight.paymentRequired && !equal(bound.publicKey(), preflight.checkpoint!.opening.sellerPublicKey)) throw new WireError('unauthorized', 0, 'seller_public_key', 'Signer 与开池卖方不一致')
   const payloads = input.contentPayloads.map(copyBytes)
   const price = await verifyDeliveryPrice(preflight.quoteTerms, preflight.contentHashes, payloads, input.seed)
-  if (price !== preflight.expectedPrice || preflight.authorization.sellerAmountAfterSatoshis !== previous.sellerAmountSatoshis + price) throw new WireError('invalid_evidence', 6, 'seller_amount_after_satoshis', '授权金额或序号与已验证内容价格不一致')
-  const outbound = await createContentDelivery(bound, preflight.authorizationID, payloads)
+  if (preflight.paymentRequired) {
+    const previous = preflight.checkpoint!.payment
+    if (price !== preflight.expectedPrice || preflight.authorization!.sellerAmountAfterSatoshis !== previous.sellerAmountSatoshis + price) throw new WireError('invalid_evidence', 6, 'seller_amount_after_satoshis', '授权金额或序号与已验证内容价格不一致')
+  } else if (price !== 0n) {
+    throw new WireError('invalid_evidence', 6, 'price', '无授权交付的实际内容金额必须为零')
+  }
+  const outbound = await createContentDelivery(bound, preflight.contentRequestId, payloads)
   return {
     outbound,
     evidence: { rawKind1: copyBytes(input.quoteRaw), rawKind5: copyBytes(input.requestRaw), rawKind6: outbound.bytes() }
@@ -351,6 +425,7 @@ export async function prepareSellerDelivery (facts: Readonly<PureFunctionFacts>,
  * 卖方收款：验证 exact Kind 7 的授权 ID 与本方 exact Kind 5 一致、序号恰好
  * +1、金额不倒退、容量足够，验过买方签名后补签并合并完整交易。
  */
+
 export async function completeSellerPayment (facts: Readonly<PureFunctionFacts>, input: CompletePaymentInput, signer: Signer): Promise<{ rawTransaction: Uint8Array, pool: SellerPoolEvidence }> {
   bitfsDebug('BitFSProtocol', 'seller.payment.complete', () => ({ facts }))
   const bound = bindSigner(signer, 'seller_signer')
@@ -463,7 +538,7 @@ export async function completeSellerArbitratedPayment (facts: Readonly<PureFunct
   const response = decodeKind9Response(input.responseRaw)
   const receipt = unmarshalReceipt(response.arbitrationReceiptCBOR)
   const claim = unmarshalClaim(request.arbitrationClaimCBOR)
-  const authorization = decodePaymentAuthorization(claim.paymentAuthorizationCBOR)
+  const authorization = decodeNormalizedPaymentAuthorization(claim.paymentAuthorizationCBOR)
   const keys = parseArbitratedPoolLockingScript(claim.poolOutputLockingScript)
   if (!equal(bound.publicKey(), keys.sellerPublicKey)) throw new WireError('unauthorized', 9, 'seller_public_key', 'Signer 与 Claim 卖方不一致')
   try { verifyWireDocument(keys.buyerPublicKey, 5, claim.paymentAuthorizationCBOR, claim.buyerPaymentAuthorizationSignature) } catch (error) { throw rethrow(error, 'invalid_signature', 9, 'buyer_payment_authorization_signature') }
@@ -582,35 +657,38 @@ export async function prepareBuyerContentRequest (facts: Readonly<PureFunctionFa
   const now = requireNow(facts)
   const signedQuote = decodeKind1Quote(input.quoteRaw)
   const verifiedQuote = verifyQuoteForBuyer(signedQuote, now, bound.publicKey())
+  const terms = verifiedQuote.terms
+  if (input.deliveryDeadline <= now) throw new WireError('expired', 5, 'delivery_deadline_unix_seconds', '交付截止时间不在未来')
+  if (!(now < terms.quoteExpiresAtUnixSeconds)) throw new WireError('expired', 5, 'quote_expires_at_unix_seconds', '报价已经失效')
+  if (input.deliveryDeadline > terms.quoteExpiresAtUnixSeconds) throw new WireError('invalid_evidence', 5, 'delivery_deadline_unix_seconds', '交付截止时间超过报价失效时间')
+  const hashes = input.contentHashes.map(copyBytes)
+  validateContentBatch(terms, hashes)
+  const price = await contentHashesPriceSatoshis(terms, hashes, input.seed)
+  if (price === 0n) {
+    // 本批金额为零：不携带付款授权，不触达任何费用池证据（即使已有可用池，
+    // 也不推进它的付款序号）。仍对完整统一请求主体签名。
+    const outbound = await createContentRequest(bound, {
+      fileQuoteTermsID: copyBytes(verifiedQuote.termsID),
+      contentHashes: hashes,
+      deliveryDeadlineUnixSeconds: input.deliveryDeadline
+    })
+    return { outbound, authorization: { rawKind1: copyBytes(input.quoteRaw), rawKind5: outbound.bytes() } }
+  }
+  if (input.pool === undefined) throw new WireError('state_conflict', 5, 'payment_authorization', '正额请求缺少费用池证据')
   const checkpoint = await buyerPoolCheckpoint(input.pool)
   const opening = checkpoint.opening
   const previous = checkpoint.payment
   if (!equal(bound.publicKey(), opening.buyerPublicKey)) throw new WireError('unauthorized', 5, 'buyer_public_key', 'Signer 与开池买方不一致')
   const details = await deriveOpeningDetails(opening)
   checkRefundNotExpired(facts, details.refundLockTime)
-  const terms = verifiedQuote.terms
-  if (input.deliveryDeadline <= now) throw new WireError('expired', 5, 'delivery_deadline_unix_seconds', '交付截止时间不在未来')
-  if (!(now < terms.quoteExpiresAtUnixSeconds)) throw new WireError('expired', 5, 'quote_expires_at_unix_seconds', '报价已经失效')
-  if (input.deliveryDeadline > terms.quoteExpiresAtUnixSeconds) throw new WireError('invalid_evidence', 5, 'delivery_deadline_unix_seconds', '交付截止时间超过报价失效时间')
   if (!equal(opening.buyerPublicKey, terms.buyerPublicKey) || !equal(opening.sellerPublicKey, signedQuote.sellerPublicKey)) throw new WireError('invalid_evidence', 5, 'participant_public_keys', '费用池参与方与报价不一致')
   if (!verifiedQuote.allowsArbiter(opening.arbiterPublicKey)) throw new WireError('invalid_evidence', 5, 'supported_arbiter_public_keys', '开池仲裁方不在报价白名单内')
   if (!equal(previous.refundTemplateTxId, details.refundTemplateTxId) || previous.paymentSequence >= FINAL_POOL_SEQUENCE - 1) throw new WireError('state_conflict', 0, 'payment_sequence', '付款序号陈旧')
   if (checkpoint.buyerLocal !== true) await verifyAcceptedPayment(previous, opening)
   const targetSequence = previous.paymentSequence + 1
-  const hashes = input.contentHashes.map(copyBytes)
-  validateContentBatch(terms, hashes)
-  const price = await contentHashesPriceSatoshis(terms, hashes, input.seed)
   if (previous.sellerAmountSatoshis > MAX_UINT64 - price) throw new WireError('insufficient_balance', 5, 'seller_amount_after_satoshis', '聚合价格超过剩余池余额')
   const sellerAmountAfter = previous.sellerAmountSatoshis + price
   await checkPaymentCapacity(opening, previous, targetSequence, sellerAmountAfter)
-  const authorization: PaymentAuthorization = {
-    fileQuoteTermsID: copyBytes(verifiedQuote.termsID),
-    refundTemplateTxID: copyBytes(details.refundTemplateTxId),
-    paymentSequence: targetSequence,
-    sellerAmountAfterSatoshis: sellerAmountAfter,
-    contentHashes: hashes,
-    deliveryDeadlineUnixSeconds: input.deliveryDeadline
-  }
   const unsigned = checkpoint.buyerLocal === true
     ? await buildBuyerLocalState(opening, previous, targetSequence, sellerAmountAfter)
     : await buildPaymentUpdate(opening, previous, targetSequence, sellerAmountAfter)
@@ -622,7 +700,16 @@ export async function prepareBuyerContentRequest (facts: Readonly<PureFunctionFa
       refundTemplateRaw: copyBytes(opening.refundTemplateRaw)
     } }, signal)
   }
-  const outbound = await createContentRequest(authorizingSigner, authorization)
+  const outbound = await createContentRequest(authorizingSigner, {
+    fileQuoteTermsID: copyBytes(verifiedQuote.termsID),
+    contentHashes: hashes,
+    deliveryDeadlineUnixSeconds: input.deliveryDeadline,
+    paymentAuthorization: {
+      refundTemplateTxID: copyBytes(details.refundTemplateTxId),
+      paymentSequence: targetSequence,
+      sellerAmountAfterSatoshis: sellerAmountAfter
+    }
+  })
   return { outbound, authorization: { rawKind1: copyBytes(input.quoteRaw), rawKind5: outbound.bytes() } }
 }
 
@@ -630,12 +717,73 @@ export async function prepareBuyerContentRequest (facts: Readonly<PureFunctionFa
  * 买方验货付款：验收 exact Kind 6 并产生整批唯一的最小 exact Kind 7 凭证。
  * 先验 payload 与 seed 归属，再签 Kind 7；不产生“已付款”状态。
  */
-export async function verifyBuyerDelivery (facts: Readonly<PureFunctionFacts>, input: VerifyDeliveryInput, signer: Signer): Promise<{ payloads: Uint8Array[], outbound: Artifact }> {
-  bitfsDebug('BitFSProtocol', 'buyer.delivery.verify', () => ({ facts }))
-  const bound = bindSigner(signer, 'buyer_signer')
+/** 统一内容验货结果（不签名）：金额与付款责任由协议按报价与实际清单独立判定。 */
+export interface VerifiedContentDelivery {
+  payloads: Uint8Array[]
+  contentRequestId: Uint8Array
+  amountSatoshis: bigint
+  paymentRequired: boolean
+}
+
+/**
+ * 统一验货：Kind 6 绑定完整 Kind 5 请求（含报价引用、清单、截止时间与授权存在性），
+ * 全量校验签名、数量、顺序、逐项哈希、Seed 归属与批次金额。不产生任何签名；
+ * 调用方应在可靠暂存验货结果后，仅当 paymentRequired 时调用 preparePayment。
+ */
+export async function verifyContentDelivery (facts: Readonly<PureFunctionFacts>, input: VerifyDeliveryInput): Promise<VerifiedContentDelivery> {
+  bitfsDebug('BitFSProtocol', 'buyer.delivery.verifyContent', () => ({ facts }))
+  if (input?.authorization?.rawKind1 == null || input?.authorization?.rawKind5 == null || input?.deliveryRaw == null) {
+    throw new WireError('invalid_evidence', 6, 'input', '验货输入证据不完整')
+  }
   const now = requireNow(facts)
   const signedQuote = decodeKind1Quote(input.authorization.rawKind1)
-  verifyQuoteForBuyer(signedQuote, now, bound.publicKey())
+  const verifiedQuote = verifyQuoteEvidence(signedQuote)
+  const quoteTerms = verifiedQuote.terms
+  if (!(now < quoteTerms.quoteExpiresAtUnixSeconds)) throw new WireError('expired', 5, 'quote_expires_at_unix_seconds', '报价已经失效')
+  const request = decodeKind5Request(input.authorization.rawKind5)
+  const inner = request.paymentAuthorizationCBOR
+  const unified = decodeContentRequest(inner)
+  const contentRequestId = sha256(inner)
+  if (!equal(unified.fileQuoteTermsID, verifiedQuote.termsID)) throw new WireError('invalid_evidence', 5, 'file_quote_terms_id', '内容请求未引用给定报价')
+  verifyWireDocument(quoteTerms.buyerPublicKey, 5, inner, request.buyerPaymentAuthorizationSignature)
+  if (!(now < unified.deliveryDeadlineUnixSeconds)) throw new WireError('expired', 5, 'delivery_deadline_unix_seconds', '交付截止时间已过')
+  if (unified.deliveryDeadlineUnixSeconds > quoteTerms.quoteExpiresAtUnixSeconds) throw new WireError('invalid_evidence', 5, 'delivery_deadline_unix_seconds', '交付截止时间超过报价失效时间')
+  validateContentBatch(quoteTerms, unified.contentHashes)
+  const delivery = decodeKind6Delivery(input.deliveryRaw)
+  verifyWireDocument(signedQuote.sellerPublicKey, 6, delivery.contentDeliveryCBOR, delivery.sellerContentDeliverySignature)
+  const deliveryRequestID = decodeContentDeliveryDocument(delivery.contentDeliveryCBOR)
+  if (!equal(deliveryRequestID, contentRequestId)) throw new WireError('invalid_evidence', 6, 'content_delivery_cbor', '交付未引用给定请求')
+  const hashes = decodeValidatedHashes(unified.contentHashes)
+  const payloads = decodeContentPayloads(delivery.contentPayloadsCBOR)
+  const price = await verifyDeliveryPrice(quoteTerms, hashes, payloads, input.seed)
+  if (!unified.paymentAuthorization) {
+    if (price !== 0n) throw new WireError('invalid_evidence', 6, 'price', '正额交付缺少付款授权')
+    return { payloads: payloads.map(copyBytes), contentRequestId, amountSatoshis: price, paymentRequired: false }
+  }
+  if (!unified.legacy && price === 0n) throw new WireError('invalid_evidence', 6, 'price', '零额交付不得携带付款授权')
+  if (input.pool === undefined) throw new WireError('state_conflict', 6, 'payment_authorization', '带付款授权的交付缺少费用池证据')
+  const checkpoint = await buyerPoolCheckpoint(input.pool)
+  const opening = checkpoint.opening
+  const previous = checkpoint.payment
+  const details = await deriveOpeningDetails(opening)
+  checkRefundNotExpired(facts, details.refundLockTime)
+  const authorizationFields = unified.paymentAuthorization
+  if (!equal(authorizationFields.refundTemplateTxID, details.refundTemplateTxId)) throw new WireError('invalid_evidence', 6, 'refund_template_txid', '内容请求未绑定开池证明')
+  if (!equal(opening.buyerPublicKey, quoteTerms.buyerPublicKey) || !equal(opening.sellerPublicKey, signedQuote.sellerPublicKey)) throw new WireError('invalid_evidence', 6, 'participant_public_keys', '内容请求参与方与报价不一致')
+  if (!verifiedQuote.allowsArbiter(opening.arbiterPublicKey)) throw new WireError('invalid_evidence', 6, 'supported_arbiter_public_keys', '开池仲裁方不在报价白名单内')
+  if (previous.paymentSequence + 1 !== authorizationFields.paymentSequence || previous.paymentSequence >= FINAL_POOL_SEQUENCE - 1) throw new WireError('state_conflict', 0, 'payment_sequence', '付款序号陈旧')
+  if (checkpoint.buyerLocal !== true) await verifyAcceptedPayment(previous, opening)
+  if (previous.sellerAmountSatoshis > MAX_UINT64 - price || authorizationFields.sellerAmountAfterSatoshis !== previous.sellerAmountSatoshis + price) throw new WireError('invalid_evidence', 7, 'seller_amount_after_satoshis', '卖方金额与聚合内容价格不一致')
+  await checkPaymentCapacity(opening, previous, authorizationFields.paymentSequence, authorizationFields.sellerAmountAfterSatoshis)
+  return { payloads: payloads.map(copyBytes), contentRequestId, amountSatoshis: price, paymentRequired: true }
+}
+
+/** 为已验货且带付款责任的交付生成 exact Kind 7（必须在验货结果可靠保存后调用）。 */
+export async function preparePayment (facts: Readonly<PureFunctionFacts>, input: VerifyDeliveryInput & { verified: VerifiedContentDelivery }, signer: Signer): Promise<Artifact> {
+  bitfsDebug('BitFSProtocol', 'buyer.delivery.preparePayment', () => ({ facts }))
+  if (!input.verified.paymentRequired) throw new WireError('state_conflict', 7, 'payment_required', '零额交付没有付款责任，不能生成 Kind 7')
+  if (input.pool === undefined) throw new WireError('state_conflict', 7, 'payment_authorization', '付款缺少费用池证据')
+  const bound = bindSigner(signer, 'buyer_signer')
   const checkpoint = await buyerPoolCheckpoint(input.pool)
   const opening = checkpoint.opening
   const previous = checkpoint.payment
@@ -643,27 +791,25 @@ export async function verifyBuyerDelivery (facts: Readonly<PureFunctionFacts>, i
   const details = await deriveOpeningDetails(opening)
   checkRefundNotExpired(facts, details.refundLockTime)
   const request = decodeKind5Request(input.authorization.rawKind5)
-  const requestID = sha256(request.paymentAuthorizationCBOR)
-  const { authorization, quoteTerms } = await verifyContentRequestEvidence(request, signedQuote, opening)
-  if (!equal(previous.refundTemplateTxId, details.refundTemplateTxId)) throw new WireError('invalid_evidence', 6, 'refund_template_txid', '内容请求未绑定开池证明')
-  checkContentRequestTiming(authorization, quoteTerms, now)
-  const delivery = decodeKind6Delivery(input.deliveryRaw)
-  const deliveryAuthorizationID = decodeContentDeliveryDocument(delivery.contentDeliveryCBOR)
-  if (!equal(deliveryAuthorizationID, requestID)) throw new WireError('invalid_evidence', 6, 'content_delivery_cbor', '交付未引用给定请求')
-  const hashes = decodeValidatedHashes(authorization.contentHashes)
-  const payloads = decodeContentPayloads(delivery.contentPayloadsCBOR)
-  const price = await verifyDeliveryPrice(quoteTerms, hashes, payloads, input.seed)
-  if (previous.paymentSequence + 1 !== authorization.paymentSequence || previous.paymentSequence >= FINAL_POOL_SEQUENCE - 1) throw new WireError('state_conflict', 0, 'payment_sequence', '付款序号陈旧')
-  if (checkpoint.buyerLocal !== true) await verifyAcceptedPayment(previous, opening)
-  if (previous.sellerAmountSatoshis > MAX_UINT64 - price || authorization.sellerAmountAfterSatoshis !== previous.sellerAmountSatoshis + price) throw new WireError('invalid_evidence', 7, 'seller_amount_after_satoshis', '卖方金额与聚合内容价格不一致')
-  await checkPaymentCapacity(opening, previous, authorization.paymentSequence, authorization.sellerAmountAfterSatoshis)
+  const unified = decodeContentRequest(request.paymentAuthorizationCBOR)
+  const authorizationFields = unified.paymentAuthorization!
   const unsigned = checkpoint.buyerLocal === true
-    ? await buildBuyerLocalState(opening, previous, authorization.paymentSequence, authorization.sellerAmountAfterSatoshis)
-    : await buildPaymentUpdate(opening, previous, authorization.paymentSequence, authorization.sellerAmountAfterSatoshis)
+    ? await buildBuyerLocalState(opening, previous, authorizationFields.paymentSequence, authorizationFields.sellerAmountAfterSatoshis)
+    : await buildPaymentUpdate(opening, previous, authorizationFields.paymentSequence, authorizationFields.sellerAmountAfterSatoshis)
   const engine = new MultisigPoolEngine({ buyerPublicKey: opening.buyerPublicKey, sellerPublicKey: opening.sellerPublicKey, arbiterPublicKey: opening.arbiterPublicKey })
   const buyerSignature = await engine.signRole(bound, 'buyer', unsigned, details.poolOutputSatoshis)
-  const outbound = encodePaymentUpdate(requestID, buyerSignature)
-  return { payloads: payloads.map(copyBytes), outbound }
+  return encodePaymentUpdate(input.verified.contentRequestId, buyerSignature)
+}
+
+/**
+ * 买方验货付款（兼容包装）：验收 exact Kind 6 并产生整批唯一的最小 exact Kind 7 凭证。
+ * 新调用方应改用 verifyContentDelivery + preparePayment 两步（先可靠保存再付款）。
+ */
+export async function verifyBuyerDelivery (facts: Readonly<PureFunctionFacts>, input: VerifyDeliveryInput, signer: Signer): Promise<{ payloads: Uint8Array[], outbound: Artifact }> {
+  const verified = await verifyContentDelivery(facts, input)
+  if (!verified.paymentRequired) throw new WireError('state_conflict', 7, 'payment_required', '零额交付没有付款责任，不能生成 Kind 7')
+  const outbound = await preparePayment(facts, { ...input, verified }, signer)
+  return { payloads: verified.payloads, outbound }
 }
 
 /**
@@ -1100,7 +1246,7 @@ async function buildClaimFromAuthorization (opening: OpeningProof, request: Sign
 
 function validateRequestEvidence (request: { arbitrationClaimCBOR: Uint8Array, sellerArbitrationClaimSignature: Uint8Array, contentPayloadsCBOR: Uint8Array }): ValidatedRequestEvidence {
   const claim = unmarshalClaim(request.arbitrationClaimCBOR)
-  const authorization = decodePaymentAuthorization(claim.paymentAuthorizationCBOR)
+  const authorization = decodeNormalizedPaymentAuthorization(claim.paymentAuthorizationCBOR)
   const keys = parseArbitratedPoolLockingScript(claim.poolOutputLockingScript)
   try { verifyWireDocument(keys.sellerPublicKey, 8, request.arbitrationClaimCBOR, request.sellerArbitrationClaimSignature) } catch (error) { throw rethrow(error, 'invalid_signature', 8, 'seller_arbitration_claim_signature') }
   const payloads = decodeContentPayloads(request.contentPayloadsCBOR)
@@ -1143,7 +1289,7 @@ function validateClaim (claim: ArbitrationClaim): void {
   if (claim.refundTemplateRaw.byteLength > 16 * 1024) throw new WireError('malformed_wire', 8, 'refund_template_raw', '退款模板超过协议上限')
   if (claim.paymentAuthorizationCBOR.byteLength > 16 * 1024) throw new WireError('malformed_wire', 8, 'payment_authorization_cbor', '付款授权超过协议上限')
   if (claim.buyerPaymentAuthorizationSignature.byteLength > 256) throw new WireError('malformed_wire', 8, 'buyer_payment_authorization_signature', '买方签名超过协议上限')
-  const authorization = decodePaymentAuthorization(claim.paymentAuthorizationCBOR)
+  const authorization = decodeNormalizedPaymentAuthorization(claim.paymentAuthorizationCBOR)
   const keys = parseArbitratedPoolLockingScript(claim.poolOutputLockingScript)
   validateArbitrationClaimStructure({ poolOutputSatoshis: claim.poolOutputSatoshis, poolOutputLockingScript: claim.poolOutputLockingScript, refundTemplateRaw: claim.refundTemplateRaw, paymentSequence: BigInt(authorization.paymentSequence), sellerAmountAfterSatoshis: authorization.sellerAmountAfterSatoshis })
   try { verifyWireDocument(keys.buyerPublicKey, 5, claim.paymentAuthorizationCBOR, claim.buyerPaymentAuthorizationSignature) } catch (error) { throw rethrow(error, 'invalid_signature', 8, 'buyer_payment_authorization_signature') }
@@ -1293,7 +1439,7 @@ function decodeKind5Request (raw: Uint8Array): SignedContentRequest {
 
 function decodeSignedContentRequest (raw: Uint8Array): { request: SignedContentRequest, authorization: PaymentAuthorization } {
   const request = decodeKind5Request(raw)
-  return { request, authorization: decodePaymentAuthorization(request.paymentAuthorizationCBOR) }
+  return { request, authorization: decodeNormalizedPaymentAuthorization(request.paymentAuthorizationCBOR) }
 }
 
 function decodeKind6Delivery (raw: Uint8Array): { contentDeliveryCBOR: Uint8Array, sellerContentDeliverySignature: Uint8Array, contentPayloadsCBOR: Uint8Array } {
@@ -1304,6 +1450,10 @@ function decodeKind6Delivery (raw: Uint8Array): { contentDeliveryCBOR: Uint8Arra
     contentPayloadsCBOR: fieldBytes(outer[4], 6, 'content_payloads_cbor')
   }
 }
+
+
+
+
 
 function decodeKind7Update (raw: Uint8Array): { paymentAuthorizationId: Uint8Array, buyerPaymentTransactionSignature: Uint8Array } {
   const outer = outerFields(parseAs(7, raw), 4)

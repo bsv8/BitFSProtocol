@@ -179,9 +179,9 @@ func validateContentPayloads(payloads [][]byte) error {
 		return fmt.Errorf("content payload count must be between 1 and %d", MaxContentBatchItems)
 	}
 	for index, payload := range payloads {
-		if len(payload) == 0 {
-			return fmt.Errorf("content payload #%d must not be empty", index+1)
-		}
+		// An empty payload can only match a requested sha256("") hash (the
+		// empty-file seed); downstream hash verification binds it, so only
+		// the maximum length is enforced here.
 		if uint64(len(payload)) > masterseed.BlockSize {
 			return fmt.Errorf("content payload #%d exceeds %d bytes", index+1, masterseed.BlockSize)
 		}
@@ -261,9 +261,209 @@ func DecodePaymentAuthorization(data []byte) (*PaymentAuthorization, error) {
 	return clonePaymentAuthorization(authorization), nil
 }
 
-// PaymentAuthorizationID validates canonical payment authorization CBOR and
-// returns its SHA-256 digest. It is defined exclusively over the exact
-// payment_authorization_cbor and shares its namespace with that document.
+// PaymentAuthorizationFields 是统一内容请求的可选付款授权字段：仅存在当本批
+// 应付金额大于零时。缺省编码为空字节串，不得以全零池 ID、零序号或零金额占位。
+type PaymentAuthorizationFields struct {
+	// RefundTemplateTxID 是费用池退款模板交易 ID（32 字节，禁止全零）。
+	RefundTemplateTxID []byte
+	// PaymentSequence 是目标累计付款序号，范围 1..4294967294。
+	PaymentSequence uint32
+	// SellerAmountAfterSatoshis 是本批授权后的卖方累计金额（单位 satoshi）。
+	SellerAmountAfterSatoshis uint64
+}
+
+// UnifiedContentRequest 是统一内容请求视图（Kind 5 子文档）：
+// 四元布局 [fileQuoteTermsID, contentHashesCBOR, deliveryDeadline, paymentAuthorizationCBOR]，
+// 或六元旧付款授权布局的等价视图（Legacy=true，仅历史证据恢复）。
+type UnifiedContentRequest struct {
+	// FileQuoteTermsID 是本请求引用的报价条款 ID（32 字节，禁止全零）。
+	FileQuoteTermsID protocol.FileQuoteTermsID
+	// ContentHashes 是有序且不重复的内容 SHA-256 批次。
+	ContentHashes [][]byte
+	// DeliveryDeadlineUnixSeconds 是交付截止时间（UTC Unix 秒，正整数）。
+	DeliveryDeadlineUnixSeconds int64
+	// PaymentAuthorization 是可选付款授权；金额为零时必须缺省。
+	PaymentAuthorization *PaymentAuthorizationFields
+	// Legacy 表示六元旧付款授权布局（仅历史证据恢复）。
+	Legacy bool
+	// LegacyAuthorization 是旧布局完整授权对象（仅 Legacy 时存在）。
+	LegacyAuthorization *PaymentAuthorization
+}
+
+// ValidateUnifiedContentRequest 校验统一内容请求字段宽度、池引用、序号范围与批次。
+func ValidateUnifiedContentRequest(request *UnifiedContentRequest) error {
+	const op = "content.ValidateUnifiedContentRequest"
+	if request == nil {
+		return protocol.Errorf(op, protocol.CodeInvalidEvidence, 5, "request", "content request is required")
+	}
+	if request.FileQuoteTermsID.IsZero() {
+		return protocol.Errorf(op, protocol.CodeInvalidEvidence, 5, "file_quote_terms_id", "%w", protocol.ErrZeroIdentifier)
+	}
+	if err := validateContentHashes(request.ContentHashes); err != nil {
+		return invalidEvidence(op, err)
+	}
+	if request.DeliveryDeadlineUnixSeconds <= 0 {
+		return protocol.Errorf(op, protocol.CodeInvalidEvidence, 5, "delivery_deadline_unix_seconds", "is required")
+	}
+	if authorization := request.PaymentAuthorization; authorization != nil {
+		if len(authorization.RefundTemplateTxID) != sha256.Size {
+			return protocol.Errorf(op, protocol.CodeMalformedWire, 5, "refund_template_txid", "must be 32 bytes")
+		}
+		if refundTemplateTxIDIsZero(authorization.RefundTemplateTxID) {
+			return protocol.Errorf(op, protocol.CodeInvalidEvidence, 5, "refund_template_txid", "must not be all zero")
+		}
+		if authorization.PaymentSequence == 0 || authorization.PaymentSequence > ^uint32(0)-1 {
+			return protocol.Errorf(op, protocol.CodeInvalidEvidence, 5, "payment_sequence", "must be between 1 and 4294967294")
+		}
+	}
+	return nil
+}
+
+func encodeUnifiedContentRequest(request *UnifiedContentRequest) ([]byte, error) {
+	if err := ValidateUnifiedContentRequest(request); err != nil {
+		return nil, invalidEvidence("content.EncodeUnifiedContentRequest", err)
+	}
+	hashesCBOR, err := EncodeContentHashes(request.ContentHashes)
+	if err != nil {
+		return nil, err
+	}
+	var authorizationCBOR []byte
+	if authorization := request.PaymentAuthorization; authorization != nil {
+		authorizationCBOR, err = canonicalEnc.Marshal([]any{
+			bstr(authorization.RefundTemplateTxID),
+			authorization.PaymentSequence,
+			authorization.SellerAmountAfterSatoshis,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return canonicalEnc.Marshal([]any{
+		bstr(request.FileQuoteTermsID[:]),
+		bstr(hashesCBOR),
+		request.DeliveryDeadlineUnixSeconds,
+		bstr(authorizationCBOR),
+	})
+}
+
+// EncodeUnifiedContentRequest 返回统一内容请求的 exact 规范 CBOR（四元布局）。
+func EncodeUnifiedContentRequest(request *UnifiedContentRequest) ([]byte, error) {
+	return encodeUnifiedContentRequest(request)
+}
+
+// DecodeUnifiedContentRequest 严格解码 Kind 5 内层（双布局）：六元旧付款授权
+// 仅历史恢复，四元为统一内容请求并要求规范编码精确回编一致。
+func DecodeUnifiedContentRequest(data []byte) (*UnifiedContentRequest, error) {
+	const op = "content.DecodeUnifiedContentRequest"
+	values, err := decodeArrayAny(data)
+	if err != nil {
+		return nil, malformed(op, "content_request_cbor", err)
+	}
+	if len(values) == 6 {
+		legacy, err := DecodePaymentAuthorization(data)
+		if err != nil {
+			return nil, err
+		}
+		hashes, err := DecodeContentHashes(legacy.ContentHashesCBOR)
+		if err != nil {
+			return nil, err
+		}
+		return &UnifiedContentRequest{
+			FileQuoteTermsID:            legacy.FileQuoteTermsID,
+			ContentHashes:               hashes,
+			DeliveryDeadlineUnixSeconds: legacy.DeliveryDeadlineUnixSeconds,
+			PaymentAuthorization: &PaymentAuthorizationFields{
+				RefundTemplateTxID:        append([]byte(nil), legacy.RefundTemplateTxID...),
+				PaymentSequence:           legacy.PaymentSequence,
+				SellerAmountAfterSatoshis: legacy.SellerAmountAfterSatoshis,
+			},
+			Legacy:              true,
+			LegacyAuthorization: legacy,
+		}, nil
+	}
+	if len(values) != 4 {
+		return nil, malformed(op, "content_request_cbor", fmt.Errorf("array length is %d, want 4 or 6", len(values)))
+	}
+	request := new(UnifiedContentRequest)
+	var fileQuoteTermsID []byte
+	if err := decode(values[0], &fileQuoteTermsID); err != nil {
+		return nil, malformed(op, "file_quote_terms_id", err)
+	}
+	if len(fileQuoteTermsID) != sha256.Size {
+		return nil, protocol.Errorf(op, protocol.CodeMalformedWire, 5, "file_quote_terms_id", "must be 32 bytes")
+	}
+	copy(request.FileQuoteTermsID[:], fileQuoteTermsID)
+	var hashesCBOR []byte
+	if err := decode(values[1], &hashesCBOR); err != nil {
+		return nil, malformed(op, "content_hashes_cbor", err)
+	}
+	hashes, err := DecodeContentHashes(hashesCBOR)
+	if err != nil {
+		return nil, err
+	}
+	request.ContentHashes = hashes
+	if err := decode(values[2], &request.DeliveryDeadlineUnixSeconds); err != nil {
+		return nil, malformed(op, "delivery_deadline_unix_seconds", err)
+	}
+	var authorizationCBOR []byte
+	if err := decode(values[3], &authorizationCBOR); err != nil {
+		return nil, malformed(op, "payment_authorization_cbor", err)
+	}
+	if len(authorizationCBOR) > 0 {
+		authorizationValues, err := decodeArray(authorizationCBOR, 3)
+		if err != nil {
+			return nil, malformed(op, "payment_authorization_cbor", err)
+		}
+		fields := new(PaymentAuthorizationFields)
+		if err := decode(authorizationValues[0], &fields.RefundTemplateTxID); err != nil {
+			return nil, malformed(op, "refund_template_txid", err)
+		}
+		if err := decode(authorizationValues[1], &fields.PaymentSequence); err != nil {
+			return nil, malformed(op, "payment_sequence", err)
+		}
+		if err := decode(authorizationValues[2], &fields.SellerAmountAfterSatoshis); err != nil {
+			return nil, malformed(op, "seller_amount_after_satoshis", err)
+		}
+		canonicalAuthorization, err := canonicalEnc.Marshal([]any{
+			bstr(fields.RefundTemplateTxID),
+			fields.PaymentSequence,
+			fields.SellerAmountAfterSatoshis,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if !bytes.Equal(canonicalAuthorization, authorizationCBOR) {
+			return nil, protocol.Errorf(op, protocol.CodeNonCanonical, 5, "payment_authorization_cbor", "payment authorization subdocument is not deterministically encoded")
+		}
+		request.PaymentAuthorization = fields
+	}
+	if err := ValidateUnifiedContentRequest(request); err != nil {
+		return nil, invalidEvidence(op, err)
+	}
+	canonical, err := encodeUnifiedContentRequest(request)
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(canonical, data) {
+		return nil, protocol.Errorf(op, protocol.CodeNonCanonical, 5, "content_request_cbor", "content request is not deterministically encoded")
+	}
+	return request, nil
+}
+
+// ContentRequestIDOf 返回统一内容请求 ID（exact 请求主体 SHA-256），
+// 对新四元布局与旧六元历史布局同值定义，Kind 6/7 绑定此 ID。
+func ContentRequestIDOf(contentRequestCBOR []byte) (protocol.PaymentAuthorizationID, error) {
+	if _, err := DecodeUnifiedContentRequest(contentRequestCBOR); err != nil {
+		return protocol.PaymentAuthorizationID{}, err
+	}
+	digest := sha256.Sum256(contentRequestCBOR)
+	return protocol.PaymentAuthorizationID(digest), nil
+}
+
+// PaymentAuthorizationID validates canonical content-request CBOR (either the
+// unified four-element layout or the legacy six-element authorization layout)
+// and returns its SHA-256 digest: the unified content request ID. It is
+// defined exclusively over the exact inner document bytes.
 func PaymentAuthorizationID(paymentAuthorizationCBOR []byte) (protocol.PaymentAuthorizationID, error) {
 	id, err := rawPaymentAuthorizationID(paymentAuthorizationCBOR)
 	if err != nil {
@@ -275,7 +475,7 @@ func PaymentAuthorizationID(paymentAuthorizationCBOR []byte) (protocol.PaymentAu
 
 // rawPaymentAuthorizationID 只做结构验证并返回零值 ID（内部辅助）。
 func rawPaymentAuthorizationID(paymentAuthorizationCBOR []byte) (protocol.PaymentAuthorizationID, error) {
-	if _, err := DecodePaymentAuthorization(paymentAuthorizationCBOR); err != nil {
+	if _, err := DecodeUnifiedContentRequest(paymentAuthorizationCBOR); err != nil {
 		return protocol.PaymentAuthorizationID{}, err
 	}
 	return protocol.PaymentAuthorizationID{}, nil
@@ -307,6 +507,29 @@ func NewSignedContentRequest(ctx context.Context, authorization *PaymentAuthoriz
 	}, nil
 }
 
+// NewSignedUnifiedContentRequest deterministically encodes the unified
+// content request and signs those exact bytes through SignWireDocument(1, 5, ...).
+func NewSignedUnifiedContentRequest(ctx context.Context, request *UnifiedContentRequest, signer protocol.Signer) (*SignedContentRequest, error) {
+	if ctx == nil {
+		return nil, protocol.Errorf("content.NewSignedUnifiedContentRequest", protocol.CodeCanceled, 0, "ctx", "a non-nil context is required")
+	}
+	if signer == nil {
+		return nil, protocol.Errorf("content.NewSignedUnifiedContentRequest", protocol.CodeSignerUnavailable, 0, "signer", "buyer signer is required")
+	}
+	requestCBOR, err := EncodeUnifiedContentRequest(request)
+	if err != nil {
+		return nil, err
+	}
+	signature, err := protocol.SignWireDocument(ctx, signer, protocol.WireVersion, contentRequestWireKind, requestCBOR)
+	if err != nil {
+		return nil, err
+	}
+	return &SignedContentRequest{
+		PaymentAuthorizationCBOR:           append([]byte(nil), requestCBOR...),
+		BuyerPaymentAuthorizationSignature: append([]byte(nil), signature...),
+	}, nil
+}
+
 // EncodeSignedContentRequest encodes the complete Kind 5 wire message:
 // [1, 5, payment_authorization_cbor, buyer_payment_authorization_signature].
 func EncodeSignedContentRequest(request *SignedContentRequest) ([]byte, error) {
@@ -314,7 +537,7 @@ func EncodeSignedContentRequest(request *SignedContentRequest) ([]byte, error) {
 	if request == nil || len(request.BuyerPaymentAuthorizationSignature) == 0 {
 		return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 5, "request", "signed content request and buyer payment authorization signature are required")
 	}
-	if _, err := DecodePaymentAuthorization(request.PaymentAuthorizationCBOR); err != nil {
+	if _, err := DecodeUnifiedContentRequest(request.PaymentAuthorizationCBOR); err != nil {
 		return nil, err
 	}
 	return canonicalEnc.Marshal([]any{
@@ -486,6 +709,40 @@ type PoolOpeningEvidence interface {
 	OpeningRefundTemplateTxID() []byte
 }
 
+// NormalizedPaymentAuthorization 将双布局统一请求视图规范化为旧六元授权对象；
+// 无付款授权时返回结构化错误。历史六元布局直接返回其原始授权深拷贝。
+func NormalizedPaymentAuthorization(request *UnifiedContentRequest) (*PaymentAuthorization, error) {
+	const op = "content.NormalizedPaymentAuthorization"
+	if request == nil || request.PaymentAuthorization == nil {
+		return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 5, "payment_authorization", "payment authorization is required")
+	}
+	if request.Legacy && request.LegacyAuthorization != nil {
+		return clonePaymentAuthorization(request.LegacyAuthorization), nil
+	}
+	hashesCBOR, err := EncodeContentHashes(request.ContentHashes)
+	if err != nil {
+		return nil, err
+	}
+	return &PaymentAuthorization{
+		FileQuoteTermsID:            request.FileQuoteTermsID,
+		RefundTemplateTxID:          append([]byte(nil), request.PaymentAuthorization.RefundTemplateTxID...),
+		PaymentSequence:             request.PaymentAuthorization.PaymentSequence,
+		SellerAmountAfterSatoshis:   request.PaymentAuthorization.SellerAmountAfterSatoshis,
+		ContentHashesCBOR:           hashesCBOR,
+		DeliveryDeadlineUnixSeconds: request.DeliveryDeadlineUnixSeconds,
+	}, nil
+}
+
+// DecodeNormalizedPaymentAuthorization 解码双布局 Kind 5 内层并规范化为授权对象；
+// 无授权的零额请求返回结构化错误。供仲裁/收款等必须携带付款责任的路径使用。
+func DecodeNormalizedPaymentAuthorization(data []byte) (*PaymentAuthorization, error) {
+	unified, err := DecodeUnifiedContentRequest(data)
+	if err != nil {
+		return nil, err
+	}
+	return NormalizedPaymentAuthorization(unified)
+}
+
 // VerifySignedContentRequestForOpening verifies the pool binding and buyer
 // signature of a Kind 5 against caller-supplied local opening evidence. A
 // seller may use it while forming the Kind 8 Claim, but the OpeningProof is
@@ -501,7 +758,7 @@ func VerifySignedContentRequestForOpening(request *SignedContentRequest, opening
 	if opening == nil {
 		return nil, protocol.Errorf(op, protocol.CodeInvalidEvidence, 5, "opening", "opening proof is required")
 	}
-	authorization, err := DecodePaymentAuthorization(request.PaymentAuthorizationCBOR)
+	authorization, err := DecodeNormalizedPaymentAuthorization(request.PaymentAuthorizationCBOR)
 	if err != nil {
 		return nil, err
 	}

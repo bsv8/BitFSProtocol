@@ -143,7 +143,7 @@ func (p *PreparedArbitration) DeadlineUnixSeconds() content.UnixSeconds {
 	if claim == nil {
 		return 0
 	}
-	authorization, err := content.DecodePaymentAuthorization(claim.PaymentAuthorizationCBOR)
+	authorization, err := content.DecodeNormalizedPaymentAuthorization(claim.PaymentAuthorizationCBOR)
 	if err != nil {
 		return 0
 	}

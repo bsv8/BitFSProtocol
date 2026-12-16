@@ -109,8 +109,8 @@ func TestSpecV1CddlStructuralIntegrity(t *testing.T) {
 		"wire-kind = 1..13",
 		"content-hashes = [1*64 sha256]",
 		"content-payloads = [1*64 payload]",
-		"payload = bstr .size (1..262144)",
-		"buyer-payment-authorization-signature",
+		"payload = bstr .size (0..262144)",
+		"buyer-content-request-signature",
 		"custody-gone = 2",
 		"nonce = bstr .size 32",
 	}

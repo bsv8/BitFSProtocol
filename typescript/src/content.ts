@@ -13,7 +13,7 @@ import {
 import { decodeCanonical, encodeCanonical, type CBORValue } from './cbor.js'
 import { MAX_CONTENT_BATCH_ITEMS, MAX_CONTENT_PAYLOAD_BYTES } from './constants.js'
 import { WireError } from './errors.js'
-import type { FileQuoteTerms, PaymentAuthorization } from './messages.js'
+import type { FileQuoteTerms, PaymentAuthorization, PaymentAuthorizationFields } from './messages.js'
 import { deriveRefundTemplateTxID } from './pool.js'
 import { verifyWireDocument } from './protocol.js'
 import type { OpeningProof } from './evidence.js'
@@ -252,6 +252,140 @@ function encodePaymentAuthorization (authorization: PaymentAuthorization): Uint8
   return encodeAuthorization(authorization)
 }
 
+/** 统一内容请求视图：四元新布局，或六元旧付款授权布局的等价视图（legacy）。 */
+export interface UnifiedContentRequest {
+  fileQuoteTermsID: Uint8Array
+  contentHashes: Uint8Array[]
+  deliveryDeadlineUnixSeconds: bigint
+  /** 存在当且仅当本批带有付款授权（旧布局恒存在）。 */
+  paymentAuthorization?: PaymentAuthorizationFields
+  /** true 表示六元旧付款授权字节，仅用于历史证据恢复。 */
+  legacy: boolean
+  /** 旧布局完整授权对象（仅 legacy 时存在）。 */
+  legacyAuthorization?: PaymentAuthorization
+}
+
+function encodeUnifiedContentRequest (request: UnifiedContentRequest): Uint8Array {
+  const authorization = request.paymentAuthorization
+    ? encodeCanonical([
+        copyBytes(request.paymentAuthorization.refundTemplateTxID),
+        BigInt(request.paymentAuthorization.paymentSequence),
+        request.paymentAuthorization.sellerAmountAfterSatoshis
+      ])
+    : new Uint8Array(0)
+  return encodeCanonical([
+    copyBytes(request.fileQuoteTermsID), encodeContentHashes(request.contentHashes),
+    request.deliveryDeadlineUnixSeconds, authorization
+  ])
+}
+
+/** 校验统一内容请求的字段宽度、池引用、序号范围与 content hash 批次。 */
+export function validateUnifiedContentRequest (request: UnifiedContentRequest): void {
+  const op = 'content.ValidateUnifiedContentRequest'
+  if (request.fileQuoteTermsID.byteLength !== 32) throw malformed(op, 'file_quote_terms_id', 'file_quote_terms_id 必须是 32 bytes')
+  if (allZero(request.fileQuoteTermsID)) throw invalid(op, 'file_quote_terms_id', 'file_quote_terms_id 禁止全零哨兵')
+  validateContentHashes(request.contentHashes, op)
+  if (request.deliveryDeadlineUnixSeconds <= 0n || request.deliveryDeadlineUnixSeconds > MAX_INT64) throw invalid(op, 'delivery_deadline_unix_seconds', '交付截止时间必须是正 Unix 秒')
+  const authorization = request.paymentAuthorization
+  if (authorization !== undefined) {
+    if (authorization.refundTemplateTxID.byteLength !== 32) throw malformed(op, 'refund_template_txid', 'refund_template_txid 必须是 32 bytes')
+    if (allZero(authorization.refundTemplateTxID)) throw invalid(op, 'refund_template_txid', 'refund_template_txid 禁止全零哨兵')
+    if (!Number.isInteger(authorization.paymentSequence) || authorization.paymentSequence < 1 || authorization.paymentSequence > 0xfffffffe) throw invalid(op, 'payment_sequence', '付款序号必须在 1..4294967294')
+    if (authorization.sellerAmountAfterSatoshis < 0n || authorization.sellerAmountAfterSatoshis > MAX_UINT64) throw invalid(op, 'seller_amount_after_satoshis', '卖方累计金额必须是 uint64')
+  }
+}
+
+/**
+ * 严格解码 Kind 5 内层（双布局）：六元旧付款授权仅历史恢复，四元为统一内容请求。
+ * 四元布局要求规范编码精确回编一致；缺省授权编码为空字节串，不得占位。
+ */
+export function decodeContentRequest (raw: Uint8Array): UnifiedContentRequest {
+  const op = 'content.DecodeContentRequest'
+  let decoded: CBORValue
+  try { decoded = decodeCanonical(raw, 'content_request_cbor') } catch (error) { throw wrapMalformed(op, 'content_request_cbor', error) }
+  if (!Array.isArray(decoded)) throw malformed(op, 'content_request_cbor', '内容请求必须是 CBOR 数组')
+  const values = decoded as CBORValue[]
+  if (values.length === 6) {
+    const legacyAuthorization = decodePaymentAuthorization(raw)
+    return {
+      fileQuoteTermsID: copyBytes(legacyAuthorization.fileQuoteTermsID),
+      contentHashes: legacyAuthorization.contentHashes.map(copyBytes),
+      deliveryDeadlineUnixSeconds: legacyAuthorization.deliveryDeadlineUnixSeconds,
+      paymentAuthorization: {
+        refundTemplateTxID: copyBytes(legacyAuthorization.refundTemplateTxID),
+        paymentSequence: legacyAuthorization.paymentSequence,
+        sellerAmountAfterSatoshis: legacyAuthorization.sellerAmountAfterSatoshis
+      },
+      legacy: true,
+      legacyAuthorization
+    }
+  }
+  if (values.length !== 4) throw malformed(op, 'content_request_cbor', '内容请求数组长度必须是 4 或 6')
+  const fileQuoteTermsID = sizedBytes(bytesField(values[0], op, 'file_quote_terms_id'), 32, op, 'file_quote_terms_id')
+  const contentHashes = decodeContentHashesFromField(values[1], op, 'content_hashes_cbor')
+  const deliveryDeadlineUnixSeconds = uintField(values[2], op, 'delivery_deadline_unix_seconds')
+  const authorizationRaw = bytesField(values[3], op, 'payment_authorization_cbor')
+  let paymentAuthorization: PaymentAuthorizationFields | undefined
+  if (authorizationRaw.byteLength > 0) {
+    let authorizationDecoded: CBORValue
+    try { authorizationDecoded = decodeCanonical(authorizationRaw, 'payment_authorization_cbor') } catch (error) { throw wrapMalformed(op, 'payment_authorization_cbor', error) }
+    if (!Array.isArray(authorizationDecoded) || authorizationDecoded.length !== 3) throw malformed(op, 'payment_authorization_cbor', '付款授权子文档必须是三元数组')
+    const authorizationValues = authorizationDecoded as CBORValue[]
+    paymentAuthorization = {
+      refundTemplateTxID: sizedBytes(bytesField(authorizationValues[0], op, 'refund_template_txid'), 32, op, 'refund_template_txid'),
+      paymentSequence: numberField(authorizationValues[1], op, 'payment_sequence'),
+      sellerAmountAfterSatoshis: uintField(authorizationValues[2], op, 'seller_amount_after_satoshis')
+    }
+    const reencoded = encodeCanonical([
+      copyBytes(paymentAuthorization.refundTemplateTxID), BigInt(paymentAuthorization.paymentSequence),
+      paymentAuthorization.sellerAmountAfterSatoshis
+    ])
+    if (!equalBytes(reencoded, authorizationRaw)) throw new WireError('non_canonical', 5, 'payment_authorization_cbor', '付款授权子文档不是确定性编码')
+  }
+  const request: UnifiedContentRequest = {
+    fileQuoteTermsID, contentHashes, deliveryDeadlineUnixSeconds,
+    ...(paymentAuthorization === undefined ? {} : { paymentAuthorization }),
+    legacy: false
+  }
+  validateUnifiedContentRequest(request)
+  if (!equalBytes(encodeUnifiedContentRequest(request), raw)) throw new WireError('non_canonical', 5, 'content_request_cbor', '内容请求不是确定性编码')
+  return request
+}
+
+/**
+ * 解码双布局 Kind 5 内层并规范化为旧六元授权对象；无授权（零额请求）返回结构化错误。
+ * 供仲裁/收款等必须携带付款责任的路径使用。
+ */
+export function decodeNormalizedPaymentAuthorization (raw: Uint8Array): PaymentAuthorization {
+  const op = 'content.DecodeNormalizedPaymentAuthorization'
+  const unified = decodeContentRequest(raw)
+  if (!unified.paymentAuthorization) throw invalid(op, 'payment_authorization', '付款授权不能为空')
+  if (unified.legacyAuthorization) return unified.legacyAuthorization
+  return {
+    fileQuoteTermsID: copyBytes(unified.fileQuoteTermsID),
+    refundTemplateTxID: copyBytes(unified.paymentAuthorization.refundTemplateTxID),
+    paymentSequence: unified.paymentAuthorization.paymentSequence,
+    sellerAmountAfterSatoshis: unified.paymentAuthorization.sellerAmountAfterSatoshis,
+    contentHashes: unified.contentHashes.map(copyBytes),
+    deliveryDeadlineUnixSeconds: unified.deliveryDeadlineUnixSeconds
+  }
+}
+
+/** 解码完整 Kind 5 外层报文（双布局内层字节原样返回，结构校验由 wire 层完成）。 */
+export function decodeSignedContentRequest (raw: Uint8Array): SignedContentRequest {
+  const op = 'content.DecodeSignedContentRequest'
+  let decoded: CBORValue
+  try { decoded = decodeCanonical(raw, 'wire') } catch (error) { throw wrapMalformed(op, 'wire', error) }
+  if (!Array.isArray(decoded) || decoded.length !== 4) throw malformed(op, 'wire', 'Kind 5 外层必须是四元数组')
+  const values = decoded as CBORValue[]
+  if (values[0] !== 1n) throw new WireError('unsupported_version', 5, 'wire_version', '不支持的 Kind 5 wire version')
+  if (values[1] !== 5n) throw new WireError('unsupported_kind', 5, 'wire_kind', '报文 Kind 不是 5')
+  return {
+    paymentAuthorizationCBOR: bytesField(values[2], op, 'payment_authorization_cbor'),
+    buyerPaymentAuthorizationSignature: bytesField(values[3], op, 'buyer_payment_authorization_signature')
+  }
+}
+
 /** 校验 Kind 5 付款授权字段宽度、池引用、序号范围与 content hash 批次。 */
 export function validatePaymentAuthorization (authorization: PaymentAuthorization | undefined): void {
   const op = 'content.ValidatePaymentAuthorization'
@@ -273,7 +407,7 @@ export async function verifySignedContentRequestForOpening (request: SignedConte
   const op = 'content.VerifySignedContentRequestForOpening'
   if (request == null || request.buyerPaymentAuthorizationSignature.byteLength === 0) throw invalid(op, 'request', '已签内容请求不能为空')
   if (opening == null) throw invalid(op, 'opening', '开池证据不能为空')
-  const authorization = decodePaymentAuthorization(request.paymentAuthorizationCBOR)
+  const authorization = decodeNormalizedPaymentAuthorization(request.paymentAuthorizationCBOR)
   const derived = await deriveRefundTemplateTxID(opening)
   if (derived.byteLength !== 32 || !equalBytes(derived, authorization.refundTemplateTxID)) throw invalid(op, 'refund_template_txid', '内容请求未绑定到给定开池证明')
   verifyWireDocument(opening.buyerPublicKey, 5, request.paymentAuthorizationCBOR, request.buyerPaymentAuthorizationSignature)
@@ -535,7 +669,8 @@ function validateContentPayloads (payloads: readonly Uint8Array[], op = 'content
   if (payloads.length < 1 || payloads.length > MAX_CONTENT_BATCH_ITEMS) throw invalid(op, 'content_payloads_cbor', `payload 数量必须在 1..${MAX_CONTENT_BATCH_ITEMS}`)
   for (let index = 0; index < payloads.length; index++) {
     const payload = payloads[index]!
-    if (payload.byteLength === 0) throw invalid(op, 'content_payload', `payload #${index + 1} 不能为空`)
+    // 空 payload 仅当请求哈希为 sha256("")（空文件 Seed）时能通过后续哈希校验，
+    // 不能借此绕过任何内容验证；此处只做长度上限检查。
     if (payload.byteLength > MAX_CONTENT_PAYLOAD_BYTES) throw invalid(op, 'content_payload', `payload #${index + 1} 超过 262144 bytes`)
   }
 }

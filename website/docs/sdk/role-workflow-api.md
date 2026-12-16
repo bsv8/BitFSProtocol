@@ -62,6 +62,15 @@ func PrepareContentRequest(ctx context.Context, facts protocol.Facts, input Requ
 // 先验 payload 与 seed 归属，再签 Kind 7；不产生“已付款”状态。
 func VerifyDelivery(ctx context.Context, facts protocol.Facts, input VerifyDeliveryInput, signer protocol.Signer) (payloads [][]byte, outbound wire.Artifact, err error)
 
+// VerifyContentDelivery unified-verifies an exact Kind 6 without signing: it checks the original
+// request, seller signature, payloads and batch amount; the amount and payment responsibility are
+// determined by the protocol from the signed quote, never by the caller.
+func VerifyContentDelivery(ctx context.Context, facts protocol.Facts, input VerifyDeliveryInput, signer protocol.Signer) (verified VerifiedContentDelivery, err error)
+
+// PrepareDeliveryPayment builds the exact Kind 7 payment credential for an already-verified delivery with
+// payment responsibility; zero-amount deliveries have no payment responsibility and are rejected.
+func PrepareDeliveryPayment(ctx context.Context, facts protocol.Facts, input PrepareDeliveryPaymentInput, signer protocol.Signer) (outbound wire.Artifact, err error)
+
 // PrepareClose 从调用方选定的基准池证据与目标金额构造未签名关闭 candidate 和
 // 买方 detached 签名；SDK 不判断目标金额是否符合订单或账本。返回未签名
 // candidate 原文与买方签名。

@@ -145,8 +145,8 @@ export interface PrepareOpeningInput {
 export interface RequestContentInput {
   /** 本池对应的 exact Kind 1 报价字节。 */
   quoteRaw: Uint8Array
-  /** 当前池普通证据包（初始状态可省略 latestPaymentRawTx）。 */
-  pool: BuyerPoolEvidence
+  /** 当前池普通证据包（初始状态可省略 latestPaymentRawTx）；本批金额为零时可缺省且不参与报文。 */
+  pool?: BuyerPoolEvidence
   /** 有序不重复的内容哈希批次（1..64）；等于 SeedHash 即购 seed。 */
   contentHashes: Uint8Array[]
   /** 交付截止时间（UTC Unix 秒）；必须晚于 Facts.Now 且不超过报价有效期。 */
@@ -159,8 +159,8 @@ export interface RequestContentInput {
 export interface VerifyDeliveryInput {
   /** 本批次的已签授权证据包（exact Kind 1 + exact Kind 5）。 */
   authorization: BuyerAuthorizationEvidence
-  /** 当前池普通证据包。 */
-  pool: BuyerPoolEvidence
+  /** 当前池普通证据包；仅本批带付款授权时必需。 */
+  pool?: BuyerPoolEvidence
   /** 对端发来的 exact Kind 6 字节。 */
   deliveryRaw: Uint8Array
   /** 批次含块时提供已验证 seed 原文；纯 seed 批次可空。 */
@@ -221,8 +221,8 @@ export interface ArbitratedContentInput {
 export interface DeliveryInput {
   /** 本池对应的 exact Kind 1 报价字节。 */
   quoteRaw: Uint8Array
-  /** 当前池普通证据包。 */
-  pool: SellerPoolEvidence
+  /** 当前池普通证据包；仅请求带付款授权时必需。 */
+  pool?: SellerPoolEvidence
   /** 买方发来的 exact Kind 5 字节。 */
   requestRaw: Uint8Array
   /** 原始 payload 批次，顺序与授权哈希一一对应。 */
@@ -233,29 +233,40 @@ export interface DeliveryInput {
 
 /** 预检一次 exact Kind 5 所需的原始证据；不要求先读取或提供 payload。 */
 export interface InspectDeliveryRequestInput {
-  /** 与费用池绑定的 exact Kind 1 报价字节。 */
+  /** 与请求绑定的 exact Kind 1 报价字节。 */
   quoteRaw: Uint8Array
-  /** 包含完整开池证明和当前链上付款状态的卖方证据。 */
-  pool: SellerPoolEvidence
-  /** 买方签署的 exact Kind 5 付款授权字节。 */
+  /** 包含完整开池证明和当前链上付款状态的卖方证据；仅请求带付款授权时必需。 */
+  pool?: SellerPoolEvidence
+  /** 买方签署的 exact Kind 5 字节（统一内容请求或历史付款授权布局）。 */
   requestRaw: Uint8Array
+  /** 批次含块时提供已验证 seed 原文以独立计算本批金额；纯 seed 批次可空。 */
+  seed?: Uint8Array
 }
 
 /** 已通过 Kind 5、报价、开池、签名、时间、付款状态与容量预检的摘要。 */
 export interface DeliveryRequestSummary {
-  /** SHA-256(exact payment_authorization_cbor)，授权查找 ID；不同于付款序号。 */
-  paymentAuthorizationID: Uint8Array
-  /** 授权引用的 exact 报价条款 ID。 */
+  /**
+   * SHA-256(exact content_request_cbor)，统一请求查找 ID；不同于付款序号。
+   * 与历史 paymentAuthorizationID 同值兼容（旧布局内层哈希不变）。
+   */
+  contentRequestId: Uint8Array
+  /** 历史兼容别名：与 contentRequestId 同值，仅带付款授权时返回。 */
+  paymentAuthorizationID?: Uint8Array
+  /** 请求引用的 exact 报价条款 ID。 */
   fileQuoteTermsID: Uint8Array
-  /** 授权绑定的费用池 ID。 */
-  refundTemplateTxID: Uint8Array
-  /** 目标付款状态序号，必须等于当前序号加一。 */
-  paymentSequence: number
-  /** 交付后卖方的绝对累计金额，单位 satoshi。 */
-  sellerAmountAfterSatoshis: bigint
-  /** 授权签入的交付截止时间，UTC Unix 秒。 */
+  /** 授权绑定的费用池 ID；无付款授权时缺省。 */
+  refundTemplateTxID?: Uint8Array
+  /** 目标付款状态序号；无付款授权时缺省。 */
+  paymentSequence?: number
+  /** 交付后卖方的绝对累计金额；无付款授权时缺省。 */
+  sellerAmountAfterSatoshis?: bigint
+  /** 本批实际应付金额（按签名报价对请求清单独立计价），单位 satoshi。 */
+  amountSatoshis: bigint
+  /** 本批是否产生付款责任（金额大于零且携带付款授权）。 */
+  paymentRequired: boolean
+  /** 请求签入的交付截止时间，UTC Unix 秒。 */
   deliveryDeadlineUnixSeconds: bigint
-  /** 授权签入的有序内容哈希；调用方按此顺序读取和传入 payload。 */
+  /** 请求签入的有序内容哈希；调用方按此顺序读取和传入 payload。 */
   contentHashes: Uint8Array[]
 }
 
